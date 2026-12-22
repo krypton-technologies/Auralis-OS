@@ -22,6 +22,19 @@ Auralis OS is an independent operating system combining:
 ### Exclusions
 - Does NOT depend on Linux or Windows as kernel or underlying OS
 
+### Licensing
+
+Auralis OS uses a dual-license strategy:
+
+- **LICENSE-APACHE**: Apache License 2.0 — Permissive, patent grants, suitable for commercial use
+- **LICENSE-MIT**: MIT License — Permissive, short, convenient for contribution
+
+Both licenses grant permission to use, modify, and distribute the software, subject to their respective conditions. See the LICENSE files for full text.
+
+Third-party components (including RustyFiles) have separate licenses documented in THIRD_PARTY_LICENSES.md.
+
+The dual-license strategy provides maximum flexibility for users and contributors while preserving the project's open-source nature.
+
 ### Quick Start (When Built)
 - BIOS and UEFI boot support
 - CLI and full graphical desktop environment
