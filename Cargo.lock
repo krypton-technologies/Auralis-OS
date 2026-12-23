@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "auralis-os"
 version = "0.1.0"
+
+[[package]]
+name = "auralis-os-test"
+version = "0.1.0"
