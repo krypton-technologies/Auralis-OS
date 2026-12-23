@@ -51,8 +51,8 @@ fn panic_handler(info: &PanicInfo) -> ! {
     // Print panic information
     let _ = ConsoleWriter.write_str("Kernel panic:\n");
     // Print the panic message
-    if let Some(msg) = info.message() {
-        let _ = ConsoleWriter.write_str(msg);
+    if let Some(panic_msg) = info.message() {
+        let _ = ConsoleWriter.write_str(panic_msg.as_str());
     }
     // Print newline
     let _ = ConsoleWriter.write_str("\n");
