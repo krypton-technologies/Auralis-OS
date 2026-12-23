@@ -279,6 +279,8 @@ New-ZipFixture 'zip_plain.zip' @(
     @{ Name = 'notes/data.bin'; Data = (Bytes @(1, 2, 3, 4, 5)) }
 )
 
+New-ZipFixture 'zip_empty.zip' @()
+
 $apkBytes = [IO.File]::ReadAllBytes((Join-Path $OutDir 'apk_valid.apk'))
 $truncatedZip = [byte[]]::new(20)
 [Array]::Copy($apkBytes, 0, $truncatedZip, 0, $truncatedZip.Length)
@@ -316,6 +318,32 @@ $debMembers = @(
 foreach ($member in $debMembers) { $ms.Write($member, 0, $member.Length) }
 Write-Fixture 'deb_valid.deb' $ms.ToArray()
 $ms.Dispose()
+
+# Valid ar archive that is not a Debian package.
+$ms = [IO.MemoryStream]::new()
+$ms.Write($arMagic, 0, $arMagic.Length)
+$member = ConvertTo-ArMember 'readme.txt' (Ascii-Bytes 'plain ar member')
+$ms.Write($member, 0, $member.Length)
+Write-Fixture 'ar_valid_non_deb.a' $ms.ToArray()
+$ms.Dispose()
+
+# Deb-like archive whose debian-binary member declares an unsupported version.
+$ms = [IO.MemoryStream]::new()
+$ms.Write($arMagic, 0, $arMagic.Length)
+$debBadMembers = @(
+    (ConvertTo-ArMember 'debian-binary' (Ascii-Bytes "3.0`n"))
+    (ConvertTo-ArMember 'control.tar.gz' (Bytes @(0x1F, 0x8B, 0x08, 0x00)))
+    (ConvertTo-ArMember 'data.tar.gz' (Bytes @(0x1F, 0x8B, 0x08, 0x00)))
+)
+foreach ($member in $debBadMembers) { $ms.Write($member, 0, $member.Length) }
+Write-Fixture 'malformed_deb_bad_version.deb' $ms.ToArray()
+$ms.Dispose()
+
+# Empty ar archive (valid zero-member archive, not a Debian package).
+Write-Fixture 'ar_empty_valid.a' (Ascii-Bytes "!<arch>`n")
+
+# Truncated ar archive: magic followed by an incomplete member header.
+Write-Fixture 'malformed_ar_partial_header.a' (Ascii-Bytes "!<arch>`npartial")
 
 # --- RPM ------------------------------------------------------------------
 
@@ -362,10 +390,10 @@ Set-U32LE $cfb 516 0xFFFFFFFE
 # Directory sector (sector 1 at offset 1024) with a Root Entry.
 $rootName = [Text.Encoding]::Unicode.GetBytes("Root Entry`0")
 [Array]::Copy($rootName, 0, $cfb, 1024, $rootName.Length)
-Set-U16LE $cfb 1024 64 22
+Set-U16LE $cfb (1024 + 64) 22
 $cfb[1024 + 66] = 5
 $cfb[1024 + 67] = 1
-Set-U32LE $cfb 1024 116 0xFFFFFFFE
+Set-U32LE $cfb (1024 + 116) 0xFFFFFFFE
 Write-Fixture 'cfb_valid.cfb' $cfb
 
 # --- XAR ------------------------------------------------------------------
@@ -398,11 +426,16 @@ $badDmg = [byte[]]$dmg.Clone()
 Set-U32BE $badDmg ($trailer + 4) 3
 Write-Fixture 'malformed_dmg_bad_version.dmg' $badDmg
 
-# --- Unknown / empty ------------------------------------------------------
+# --- Unknown / empty / extension spoofing --------------------------------
 
 $unknown = [byte[]]::new(64)
 for ($i = 0; $i -lt $unknown.Length; $i++) { $unknown[$i] = [byte]((0xA0 + $i) -band 0xFF) }
 Write-Fixture 'unknown.bin' $unknown
 Write-Fixture 'empty.bin' ([byte[]]::new(0))
+
+# Detection must ignore file extensions: valid PE bytes with a .txt name and
+# plain text with an .exe name.
+Write-Fixture 'spoofed_pe_as_text.txt' $pe64
+Write-Fixture 'spoofed_text_as_exe.exe' (Ascii-Bytes "This is not an executable.`n")
 
 Write-Output "fixtures written to $OutDir"

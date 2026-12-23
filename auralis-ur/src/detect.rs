@@ -472,18 +472,26 @@ fn detect_pe(bytes: &[u8]) -> DetectionOutcome {
     if &bytes[pe_off..pe_off + 2] != b"PE" {
         return DetectionOutcome::Unknown;
     }
-    if pe_off + 4 > len {
+    let signature_end = match pe_off.checked_add(4) {
+        Some(end) => end,
+        None => return malformed(FormatFamily::Pe, MalformedReason::OutOfBounds),
+    };
+    if signature_end > len {
         return malformed(FormatFamily::Pe, MalformedReason::Truncated);
     }
-    if &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
-        return DetectionOutcome::Unknown;
+    if &bytes[pe_off..signature_end] != b"PE\0\0" {
+        return malformed(FormatFamily::Pe, MalformedReason::InvalidHeader);
     }
 
     // COFF file header (20 bytes) follows the PE signature.
-    if pe_off + 24 > len {
+    let coff = pe_off + 4;
+    let coff_end = match pe_off.checked_add(24) {
+        Some(end) => end,
+        None => return malformed(FormatFamily::Pe, MalformedReason::OutOfBounds),
+    };
+    if coff_end > len {
         return malformed(FormatFamily::Pe, MalformedReason::Truncated);
     }
-    let coff = pe_off + 4;
     let machine = le_u16(bytes, coff).unwrap_or(0);
     let number_of_sections = le_u16(bytes, coff + 2).unwrap_or(0);
     let size_of_optional_header = le_u16(bytes, coff + 16).unwrap_or(0) as usize;
@@ -650,8 +658,16 @@ fn detect_elf(bytes: &[u8]) -> DetectionOutcome {
     let mut has_interp = false;
 
     if e_phnum == 0xffff {
-        // Extended program header count (PN_XNUM): stored in section header 0.
-        // Parsing it is not required for detection; skip program header scanning.
+        // Extended program header count (PN_XNUM): the real count lives in
+        // section header 0, so a valid section header 0 must exist.
+        if e_shoff == 0 || (e_shentsize as usize) < minimum_shentsize {
+            return malformed(FormatFamily::Elf, MalformedReason::InvalidHeader);
+        }
+        if checked_region(e_shoff, e_shentsize as u64, len).is_none() {
+            return malformed(FormatFamily::Elf, MalformedReason::OutOfBounds);
+        }
+        // Parsing the extended count is not required for detection; skip the
+        // program header scan.
     } else if e_phnum == 0 {
         if e_type == 2 || e_type == 3 {
             // Executable and shared-object ELF files require program headers.
@@ -708,13 +724,18 @@ fn detect_elf(bytes: &[u8]) -> DetectionOutcome {
         if checked_region(e_shoff, table_size, len).is_none() {
             return malformed(FormatFamily::Elf, MalformedReason::OutOfBounds);
         }
-    } else if e_shoff != 0 && e_shnum == 0 {
-        // Extended section count: section header 0 holds the real count.
-        if (e_shentsize as usize) < minimum_shentsize
-            || checked_region(e_shoff, e_shentsize as u64, len).is_none()
-        {
+    } else if e_shoff != 0 {
+        // Extended section count: section header 0 holds the real count (and
+        // e_shnum == 0xffff signals SHN_XINDEX).
+        if (e_shentsize as usize) < minimum_shentsize {
             return malformed(FormatFamily::Elf, MalformedReason::InvalidHeader);
         }
+        if checked_region(e_shoff, e_shentsize as u64, len).is_none() {
+            return malformed(FormatFamily::Elf, MalformedReason::OutOfBounds);
+        }
+    } else if e_shnum == 0xffff {
+        // SHN_XINDEX requires a section header table.
+        return malformed(FormatFamily::Elf, MalformedReason::InvalidHeader);
     }
 
     let architecture = architecture_from_elf_machine(e_machine, is_64);
@@ -1060,11 +1081,15 @@ fn detect_zip(bytes: &[u8]) -> DetectionOutcome {
     if disk_number != 0 || cd_start_disk != 0 || entries_this_disk != total_entries {
         return malformed(FormatFamily::Zip, MalformedReason::UnsupportedVariant);
     }
-    let cd_start = cd_offset as usize;
-    let cd_end = match cd_start.checked_add(cd_size as usize) {
-        Some(end) if end == eocd => end,
-        _ => return malformed(FormatFamily::Zip, MalformedReason::InvalidZipStructure),
+    let cd_end_u64 = match (cd_offset as u64).checked_add(cd_size as u64) {
+        Some(end) => end,
+        None => return malformed(FormatFamily::Zip, MalformedReason::InvalidZipStructure),
     };
+    if cd_end_u64 != eocd as u64 {
+        return malformed(FormatFamily::Zip, MalformedReason::InvalidZipStructure);
+    }
+    let cd_start = cd_offset as usize;
+    let cd_end = eocd;
 
     let mut cursor = cd_start;
     let mut has_manifest = false;
@@ -1210,6 +1235,10 @@ fn member_name_is_tar(field: &[u8], prefix: &[u8]) -> bool {
 
 fn detect_ar(bytes: &[u8]) -> DetectionOutcome {
     let len = bytes.len();
+    if len == 8 {
+        // A valid ar archive with zero members; not a Debian package.
+        return DetectionOutcome::Unknown;
+    }
     if len < 8 + 60 {
         return malformed(FormatFamily::Ar, MalformedReason::Truncated);
     }
@@ -1221,7 +1250,7 @@ fn detect_ar(bytes: &[u8]) -> DetectionOutcome {
     let mut has_data = false;
 
     while position < len {
-        if position + 60 > len {
+        if position.checked_add(60).map_or(true, |end| end > len) {
             return malformed(FormatFamily::Ar, MalformedReason::Truncated);
         }
         if &bytes[position + 58..position + 60] != b"`\n" {
@@ -1231,7 +1260,7 @@ fn detect_ar(bytes: &[u8]) -> DetectionOutcome {
         let size_field = &bytes[position + 48..position + 58];
         let size = match parse_decimal_ascii(size_field) {
             Some(size) => size,
-            None => return malformed(FormatFamily::Deb, MalformedReason::InvalidHeader),
+            None => return malformed(FormatFamily::Ar, MalformedReason::InvalidHeader),
         };
         let data_start = position + 60;
         let data_end = match data_start.checked_add(size) {
@@ -1379,6 +1408,11 @@ fn detect_cfb(bytes: &[u8]) -> DetectionOutcome {
         return malformed(FormatFamily::Cfb, MalformedReason::InvalidHeader);
     }
     if number_of_difat_sectors > total_sectors - 1 {
+        return malformed(FormatFamily::Cfb, MalformedReason::InvalidHeader);
+    }
+    if number_of_fat_sectors > 109 && number_of_difat_sectors == 0 {
+        // More FAT sectors than fit in the header DIFAT array require at least
+        // one DIFAT sector.
         return malformed(FormatFamily::Cfb, MalformedReason::InvalidHeader);
     }
     if first_directory_sector >= 0xFFFF_FFFA {
@@ -1621,10 +1655,15 @@ mod tests {
     #[test]
     fn truncated_ar_is_malformed() {
         assert_malformed(
-            detect(b"!<arch>\n"),
+            detect(b"!<arch>\npartial"),
             FormatFamily::Ar,
             MalformedReason::Truncated,
         );
+    }
+
+    #[test]
+    fn empty_ar_is_unknown() {
+        assert_eq!(detect(b"!<arch>\n"), DetectionOutcome::Unknown);
     }
 
     #[test]

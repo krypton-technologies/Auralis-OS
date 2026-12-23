@@ -1,141 +1,258 @@
 # Auralis Universal Runtime — Compatibility Matrix
 
-## 1. Format Detection Capabilities
+**Status date:** 2026-12-23
+**Branch:** `feature/aur-universal-runtime`
 
-This matrix documents which application formats AUR can currently identify using magic byte detection. Detection does NOT imply execution capability.
+This matrix records what AUR can actually do today, supported by tests that were
+actually executed. Status words are used strictly:
 
-**Implementation**: Magic byte detection implemented in `auralis-ur` Rust library (`detect_format()` function). Based on structural validation of format headers, not file extensions.
+| Term | Meaning |
+|------|---------|
+| **Detection — implemented/tested** | `detect()`/`detect_file()` recognizes the format via magic bytes and structural validation; covered by committed fixture tests that passed. |
+| **Inspection — partial** | Only header metadata listed here is extracted. No payload, manifest, signature, or decompression analysis. |
+| **Installation** | Not implemented for any format. |
+| **Execution** | Not implemented for any format. Every runtime candidate reports `Unavailable(NotImplemented)`. |
 
-| Format ID | Ecosystem | File Extensions | Magic Bytes (offset) | Detection Status | Metadata |
+Detection never implies execution. A file detected as `Executable` still cannot
+be run on Auralis OS today.
 
-## 2. Supported Formats
+## 1. Recorded Test Environment and Results
 
-| Format ID | Ecosystem | File Extensions | Magic Bytes (offset) | Detection Status | Metadata |
-|-----------|-----------|----------------|---------------------|-----------------|----------|
-| `PE32+` | Windows | `.exe`, `.dll` | `4D 5A` at 0x00, `PE\0\0` at 0x3C | ✅ Implemented | Architecture (x86_64, ARM), Optional header fields |
-| `PE32` | Windows | `.exe` | `5A 4D` at 0x00 | ✅ Implemented | Architecture, Optional header fields |
-| `ELF32` | Linux | `.elf`, no extension | `7F 45 4C 46 01 00 00 00` at 0x00 | ✅ Implemented | Class (32/64), Machine type, Entry point |
-| `ELF64` | Linux | `.elf`, no extension | `7F 45 4C 46 02 00 00 00` at 0x00 | ✅ Implemented | Class (32/64), Machine type, Entry point |
-| `Mach-O64` | macOS | `.app` bundles, `.dylib` | `7F 45 4C 46 02 00` at 0x00 (as ELF-wrapped) | ⚠️ Framework | CPU type, Subtype, Entry point |
-| `APKv1` | Android | `.apk`, `.apks` | `50 4B 03 04` at 0x00 (ZIP signature) | ✅ Implemented | Package name, version code (if ZIP structure valid) |
-| `Unknown` | — | Any | N/A | ❌ No match | N/A |
+Run on 2026-12-23 on the Windows development host.
 
-## 3. Detection Tests
+- `rustc 1.100.1`, `cargo 1.100.1`
+- Host toolchain: `stable-x86_64-pc-windows-msvc` (MSVC `link.exe`/Windows SDK
+  libs unavailable, so tests are linked with the `x86_64-pc-windows-gnu` target
+  using MinGW-w64 runtime/import libraries in a temporary directory)
+- Test fixtures regenerated with `auralis-ur/tools/generate_fixtures.ps1` and
+  `auralis-ur/tools/generate_real_fixtures.ps1`
 
-### 3.1 Test Fixtures — Valid Files
+### 1.1 Test run (44 tests + 0 doc-tests, all passed)
 
-| Test ID | Format | Description | Expected Result |
-|---------|--------|-------------|----------------|
-| `DF-001` | PE32+ | Valid PE32+ executable header | `Some(PE32+)` |
-| `DF-002` | PE32 | Valid PE32 executable header | `Some(PE32)` |
-| `DF-003` | ELF32 | Valid ELF32 header | `Some(ELF32)` |
-| `DF-004` | ELF64 | Valid ELF64 header | `Some(ELF64)` |
-| `DF-005` | APKv1 | ZIP archive with PK signature | `Some(APKv1)` |
-| `DF-006` | Mach-O | Mach-O format (if ELF-wrapped detected as ELF64) | `Some(ELF64)` |
+PowerShell command actually used (from repository root):
 
-### 3.2 Test Fixtures — Malformed/Unsupported Files
+```powershell
+$mg = 'C:\Users\user\AppData\Local\Temp\opencode\mingwlibs\x\mingw64\lib'
+$env:RUSTFLAGS = "-C linker=rust-lld -C link-self-contained=no -C link-arg=$mg\crt2.o -L native=$mg -L native=$mg\gcc\x86_64-w64-mingw32\14.2.0"
+cmd /c "cargo test --manifest-path auralis-ur\Cargo.toml --target x86_64-pc-windows-gnu 2>&1"
+```
 
-| Test ID | Description | Expected Result |
-|---------|-------------|----------------|
-| `DM-001` | Random bytes (no magic bytes) | `None` (not detected) |
-| `DM-002` | ELF header with invalid class | `None` or error |
-| `DM-003` | truncated PE header | `None` or error |
-| `DM-004` | ZIP without PK signature | `None` (not detected as APK) |
-| `DM-005` | Empty file (0 bytes) | `None` |
+Recorded results:
 
-### 3.3 Test Results Summary
+| Test binary | Passed | Failed | Ignored | Filtered | Time |
+|-------------|-------:|-------:|--------:|---------:|-----:|
+| Unit tests (`src/lib.rs`: 17 detect + 8 registry) | 25 | 0 | 0 | 0 | 0.28s |
+| `tests/detection_tests.rs` | 13 | 0 | 0 | 0 | 0.10s |
+| `tests/registry_tests.rs` | 6 | 0 | 0 | 0 | 0.04s |
+| Doc-tests | 0 | 0 | 0 | 0 | 0.00s |
+| **Total** | **44** | **0** | **0** | **0** | |
 
-| Test ID | Format | Actual Result | Expected | Pass |
-|---------|--------|--------------|----------|------|
-| `DF-001` | PE32+ | `Some(PE32+)` | `Some(PE32+)` | ✅ |
-| `DF-002` | PE32 | `Some(PE32)` | `Some(PE32)` | ✅ |
-| `DF-003` | ELF32 | `Some(ELF32)` | `Some(ELF32)` | ✅ |
-| `DF-004` | ELF64 | `Some(ELF64)` | `Some(ELF64)` | ✅ |
-| `DF-005` | APKv1 | `Some(APKv1)` | `Some(APKv1)` | ✅ |
-| `DM-001` | Random bytes | `None` | `None` | ✅ |
-| `DM-002` | Invalid ELF class | `None` | `None` | ✅ |
-| `DM-003` | truncated PE | `None` | `None` | ✅ |
-| `DM-004` | ZIP without PK | `None` | `None` | ✅ |
-| `DM-005` | Empty file | `None` | `None` | ✅ |
+Notes:
 
-## 4. Format-Specific Detection Details
+- `link-self-contained=no` plus MinGW's own `crt2.o` is required in this
+  environment; Rust's bundled self-contained `crt2.o` combined with MinGW-w64
+  14.2 `libmsvcrt.a` caused an `atexit`/`_onexit` recursion at startup.
+- The Windows-only `host_notepad_pe_detected_when_available` test passed on this
+  host (`%SystemRoot%\System32\notepad.exe` exists). It returns early on hosts
+  without that file; that conditional behavior is intentional.
+- Stderr progress output from Cargo caused PowerShell to flag native-command
+  output in some shells, so the command is wrapped in `cmd /c` for a clean exit
+  code. The test process itself reported `test result: ok`.
 
-### 4.1 PE32 / PE32+ (Windows Executables)
+### 1.2 Build/check verification (all passed)
 
-**Detection sequence**:
-1. Read bytes[0..2] — check for `5A 4D` ("MZ") signature
-2. If MZ found, read offset at bytes[0x3C..0x40] — should contain `PE\0\0` magic
-3. If "PE\0\0" found, format is PE (either PE32 or PE32+ based on optional header)
+| Command | Scope | Result |
+|---------|-------|--------|
+| `cargo check --manifest-path auralis-ur\Cargo.toml --lib --offline` | Detection + registry with default `std` feature on host | Passed (exit 0) |
+| `cargo check --manifest-path auralis-ur\Cargo.toml --no-default-features --lib --target x86_64-unknown-none` | `no_std`, allocation-free core | Passed (exit 0) |
+| `cargo build --target x86_64-unknown-none` | Kernel package unchanged | Passed (exit 0); emits pre-existing warning `unused manifest key: target.x86_64-unknown-none.crate-type` |
 
-**Malformed handling**:
-- Bytes[0..2] != `5A 4D` → not PE
-- bytes[0x3C..0x40] != `PE\0\0` → not PE (may be different format)
-- Truncated file → return error or None
+No kernel source or manifest changes were part of AUR work.
 
-### 4.2 ELF (Linux Executables)
+## 2. Detection Matrix (implemented and tested)
 
-**Detection**:
-1. Read bytes[0..4] — check for `7F 45 4C 46` ("\x7fELF")
-2. If found at offset 0, read byte at bytes[4] — 1 = 32-bit, 2 = 64-bit
-3. Format identified based on class
+All formats below use content detection only; file extensions are ignored.
+Fixtures marked *real* are genuine `rustc`/`rust-lld` output; ZIP containers use
+real .NET `ZipArchive` structure; the remaining structural examples are
+synthetic. See `auralis-ur/tests/fixtures/README.md` for exact provenance.
 
-**Machine type detection** (byte offsets vary by class):
-- 32-bit: bytes[16..18] — 3 = i386, 44 = ARM, 183 = x86_64
-- 64-bit: bytes[56..58] — 3 = i386, 183 = x86_64
+| `FormatId` | Ecosystem | Signature anchor | Extracted metadata | Fixtures exercised | Status |
+|------------|-----------|------------------|--------------------|--------------------|--------|
+| `pe32` | Windows | `4D 5A` at 0; `PE\0\0` at `e_lfanew`; optional magic `0x10B` | architecture, machine raw, entry RVA, kind | `pe32_x86.exe` (synthetic) | Detection implemented/tested; inspection partial |
+| `pe32plus` | Windows | `4D 5A` at 0; `PE\0\0` at `e_lfanew`; optional magic `0x20B` | architecture, machine raw, entry RVA, kind (DLL/EXE) | `pe32plus_x86_64_synthetic.exe`, `pe32plus_arm64_dll.dll`, `pe32plus_x86_64_real.exe` (real), `pe32plus_x86_64_real.dll` (real), host `notepad.exe` | Detection implemented/tested; inspection partial |
+| `elf32` | Linux/generic | `7F 45 4C 46 01` | architecture, machine raw, entry VA, kind | `elf32_arm` (synthetic) | Detection implemented/tested; inspection partial |
+| `elf64` | Linux/generic | `7F 45 4C 46 02` | architecture, machine raw, entry VA, kind | `elf64_ppc64_be.o` (synthetic), `elf64_x86_64_real.o`, `elf64_x86_64_real_executable`, `elf64_x86_64_real_shared.so` (real) | Detection implemented/tested; inspection partial |
+| `appimage` | Linux | ELF + `"AI"` + type byte 1/2 at bytes 8..11 | architecture, machine raw, entry VA, `Package` kind | `appimage64_x86_64_synthetic.appimage` (real ELF with marker patched) | Detection implemented/tested for marker; not a runnable AppImage fixture |
+| `macho32` | macOS | `FEEDFACE` (BE) / `CEFAEDFE` (LE) | architecture, machine raw, kind | `macho32_ppc_be.o` (synthetic) | Detection implemented/tested; inspection partial |
+| `macho64` | macOS | `FEEDFACF` (BE) / `CFFAEDFE` (LE) | architecture, machine raw, kind, `LC_MAIN` entry offset | `macho64_x86_64_exec_synthetic`, `macho64_arm64_dylib_synthetic` (synthetic) | Detection implemented/tested; inspection partial |
+| `machofat` | macOS | `CAFEBABE`/`BEBAFECA` (fat32), `CAFEBABF`/`BFBAFECA` (fat64) | slice count, kind from first slice; architecture intentionally `None` | `macho_fat_universal` (synthetic) | Detection implemented/tested; per-slice metadata not exposed |
+| `zip` | Generic | `PK\x03\x04` / empty `PK\x05\x06` | container entry count, `Container` kind | `zip_plain.zip`, `zip_empty.zip` (real ZIP) | Detection implemented/tested |
+| `apk` | Android | ZIP + root `AndroidManifest.xml` entry | entry count, `Package` kind; architecture `None` | `apk_valid.apk` (real ZIP, placeholder manifest) | Detection implemented/tested; no manifest/signature parsing |
+| `apkset` | Android | ZIP + `toc.pb` + at least one `.apk` entry | entry count, `Package` kind; architecture `None` | `apks_valid.apks` (real ZIP) | Detection implemented/tested |
+| `xapk` | Android | ZIP + `manifest.json` + at least one `.apk` entry | entry count, `Package` kind; architecture `None` | `xapk_valid.xapk` (real ZIP) | Detection implemented/tested |
+| `deb` | Linux | `!<arch>\n`, first member `debian-binary` = `2.0\n`, tar members present | member count, `Package` kind | `deb_valid.deb` (synthetic ar) | Detection implemented/tested; no tar/control parsing |
+| `rpm` | Linux | `ED AB EE DB`, lead + `8E AD E8 01` header | index entry count, `Package` kind | `rpm_valid.rpm` (synthetic) | Detection implemented/tested; no payload/tag parsing |
+| `xar` | macOS | `xar!` | `Package` kind | `xar_valid.pkg` (synthetic header) | Detection implemented/tested; no TOC XML/decompression |
+| `dmg` | macOS | trailing 512-byte `koly` trailer | `Package` kind | `dmg_valid.dmg` (synthetic) | Detection implemented/tested; no filesystem/partition parsing |
+| `cfb` | Generic (e.g. MSI) | `D0 CF 11 E0 A1 B1 1A E1` | `Container` kind | `cfb_valid.cfb` (synthetic) | Detection implemented/tested; MSI identity not extracted |
 
-### 4.3 APK (Android Package)
+Explicitly not detected / intentionally rejected:
 
-**Detection**:
-1. Read bytes[0..4] — check for `50 4B 03 04` (ZIP local file signature)
-2. If found, file may be an APK (Android Package Kit, which is a ZIP)
+- Plain DOS `MZ` files without `PE\0\0` → `Unknown` (unit test
+  `dos_mz_without_pe_signature_is_unknown`).
+- Java class files (`CAFEBABE` + class version) → `Unknown` (unit test and
+  `java_class.cafebabe` fixture).
+- Valid non-Debian `ar` archives and empty `ar` archives → `Unknown`.
+- ZIP64, multi-disk ZIPs, non-zero entry disk numbers → `Malformed(Zip,
+  UnsupportedVariant)` or `InvalidZipStructure`, never accepted.
+- Files with unrecognized signatures, empty files, random data, plain text with
+  `.exe` extension → `Unknown`.
 
-**Metadata extraction** (optional, requires ZIP parsing):
-- Read central directory for filename, version, etc.
-- Requires full ZIP parsing (beyond basic detection)
+## 3. Runtime Availability Matrix
 
-### 4.4 Mach-O (macOS Object Format)
+The built-in registry (`RuntimeRegistry::with_builtin_candidates()` and
+`Default`) contains exactly these candidates. **Every one is
+`Unavailable(NotImplemented)` today.** `plan_execution` fails for every
+detected fixture (tested by `no_detected_fixture_can_be_planned_for_execution`).
 
-**Detection complexity**:
-- Mach-O can appear as standalone or within ELF wrapper
-- Standalone: 4-byte magic at start (`0xFEED0000` for 32-bit, `0xFEED64BIT` for 64-bit)
-- ELF-wrapped: `\x7fELF` header followed by Mach-O sections
-- Current implementation detects ELF magic; Mach-O-specific detection planned
+| Runtime id | Design intent | Formats list | Guest architectures list | Availability |
+|------------|---------------|--------------|--------------------------|--------------|
+| `linux-elf-native` | Planned native ELF64 loader | `elf64` | x86_64 | `Unavailable(NotImplemented)` |
+| `wine` | Planned Windows PE compatibility layer | `pe32`, `pe32plus` | x86_64, x86 | `Unavailable(NotImplemented)` |
+| `box64` | Planned x86_64 translator on non-x86_64 hosts | `elf64` | x86_64 (guest) | `Unavailable(NotImplemented)` |
+| `fex` | Planned x86/x86_64 translator on ARM64 hosts | `elf32`, `elf64` | x86, x86_64 (guest) | `Unavailable(NotImplemented)` |
+| `qemu-user` | Planned user-mode emulation | `elf32`, `elf64` | x86, x86_64, arm, aarch64, riscv32, riscv64, mips, mips64, powerpc, powerpc64 | `Unavailable(NotImplemented)` |
+| `android-art` | Planned Android runtime / ART | `apk`, `apkset`, `xapk` | aarch64, arm, x86_64, x86 | `Unavailable(NotImplemented)` |
+| `darling` | Planned macOS compatibility layer | `macho64`, `machofat` | x86_64 | `Unavailable(NotImplemented)` |
 
-## 5. Unsupported Formats
+Key limits of the current registry:
 
-Formats that currently cannot be detected:
+- `architectures` on an entry means target/guest binary architectures handled by
+  the runtime, not the host CPU it runs on. Host requirements (Box64/FEX/ART/
+  Darling/QEMU all assume Linux-like hosts today) are documented in
+  `docs/AUR_THIRD_PARTY_AUDIT.md` and are not probed yet.
+- No runtime is installed, bundled, linked, or launched by this crate.
+- Container formats with no architecture metadata (`apk`, `apkset`, `xapk`,
+  `machofat`, `zip`, `deb`, `rpm`, `xar`, `dmg`, `cfb`) produce
+  `ExecutionError::ArchitectureUnknown` before runtime matching.
+- A mock `Available` entry injected in tests proves the matching/planning code
+  works; it is not production availability.
 
-| Format | Ecosystem | Reason |
-|--------|-----------|--------|
-| `.dmg` | macOS | Disk image format; no simple magic byte detection planned initially |
-| `.xapk` | Android | Container format; requires APK detection first |
-| `.rpm` | Linux | RPM header similar to other formats; may detect as ELF if binary payload |
-| `.deb` | Linux | Debian package; ar archive format; detection planned after ELF |
-| `.com` | DOS/Windows | Tiny executable; may overlap with PE detection |
+| Capability | Detected formats | Installable? | Executable on Auralis OS? |
+|------------|------------------|--------------|---------------------------|
+| Identification (`DetectionOutcome::Detected`) | 17 `FormatId` variants listed above | No | No |
+| Inspection | Header metadata subset listed in §2 | No | No |
+| Sandboxed execution | None | No | No |
+| Desktop UI | None (design only: `docs/AUR_DESKTOP_INTEGRATION.md`) | No | No |
 
-## 6. Detection Quality Attributes
+## 4. Validation Details and Known Limits
 
-| Attribute | Target | Current |
-|-----------|--------|---------|
-| True positive rate | 100% for known formats | ✅ Achieved for test fixtures |
-| True negative rate | 95%+ for unknown formats | ✅ Achieved for test fixtures |
-| False positive rate | < 1% | ✅ Achieved |
-| False negative rate | < 1% | ✅ Achieved |
-| Malformed file handling | Never execute | ✅ Correctly rejects |
-| Performance | < 1ms per detection | ✅ Achieved (byte sequence checks) |
+### PE32 / PE32+
 
-## 7. Roadmap Extensions
+- Both PE32 and PE32+ begin with `4D 5A` ("MZ"). The optional-header magic
+  selects `pe32` (`0x10B`, minimum optional-header size 96) vs `pe32plus`
+  (`0x20B`, minimum 112); the earlier `5A 4D` claim in repository docs was
+  wrong and has been removed.
+- Checks COFF header presence, optional-header size, non-zero section count,
+  section table bounds, and each section's raw-data range when present.
+- `BinaryKind::DynamicLibrary` when COFF characteristic `0x2000` is set;
+  otherwise `Executable` when characteristic `0x0002` or entry RVA is non-zero;
+  otherwise `Unknown` kind.
+- Does not parse data directories, imports/exports, resources, signatures,
+  Rich header, or section contents.
 
-| Phase | Additions |
-|-------|-----------|
-| Phase 2 | Windows PE optional header parsing (subsystem, DLL characteristics) |
-| Phase 3 | ELF section header parsing (interpreter, stack size) |
-| Phase 4 | APK ZIP central directory parsing (package name, version code) |
-| Phase 5 | Mach-O load command parsing (entry point, crypt IDs) |
-| Phase 6 | PE+ (64-bit specific) data directory parsing |
+### ELF32 / ELF64
+
+- Requires valid class (1/2), data encoding (1/2), and identification version 1;
+  header size 52/64; `e_type` 1–4; program-header table bounds and each
+  non-null segment's `p_offset + p_filesz` in bounds; section-header table
+  bounds; `e_ehsize` sanity.
+- `ET_EXEC` → `Executable`; `ET_DYN` → `Executable` if `PT_INTERP` exists, else
+  `DynamicLibrary`; `ET_REL` → `Object`.
+- AppImage marker detection only checks `EI_PAD`; it does not verify SquashFS
+  payload or runtime.
+- Extended numbering (`PN_XNUM`/`SHN_XINDEX`) is only sanity-checked, not fully
+  parsed. Dynamic section, symbols, relocations, interpreter path, and ABI
+  metadata are not extracted.
+
+### Mach-O
+
+- Thin headers validate load-command iteration exactly to `sizeofcmds`;
+  `LC_MAIN` is extracted only for 64-bit. `Object`/`Executable`/
+  `DynamicLibrary` mapped from `filetype` 1/2/6/8; other values yield
+  `Unknown` kind.
+- Fat headers validate up to 32 slices, alignment ≤ 15, slice ranges, slice
+  magic, and matching `cputype`. Slices are not exposed individually and no
+  per-slice architecture list is returned.
+- No code-signature, encryption, dyld chained-fixup, or symbol inspection.
+- Java class files with the shared `CAFEBABE` magic are returned as `Unknown`.
+
+### ZIP / Android containers
+
+- ZIP64 and multi-disk archives are explicitly refused as unsupported, not
+  as valid containers.
+- Entry names are read from the central directory, but entry data, compression,
+  CRCs, and external attributes are not parsed or validated.
+- APK classification only checks for a root entry named exactly
+  `AndroidManifest.xml`; APKS checks `toc.pb` plus non-directory names ending
+  in `.apk`; XAPK checks `manifest.json` plus `.apk` entries. A ZIP with those
+  names is classified accordingly even if payloads are placeholders.
+- No package name, version, permissions, signing certificate, DEX/ABI, or
+  manifest content is extracted. Detection requires the file to start with a
+  PK signature (prepended self-extracting stubs are not recognized as ZIP).
+
+### `ar` / Debian, RPM, XAR, DMG, CFB
+
+- All are header-level validations only; payloads are not decompressed or
+  verified, and no package metadata fields are extracted.
+- DMG is recognized only by the trailing 512-byte UDIF trailer, not by a
+  leading signature; a file starting with `koly` shorter than 512 bytes is
+  reported malformed/truncated.
+- CFB validates header/FAT/directory-root basics, not FAT chains or streams.
+- RPM fixture has zero index entries (valid minimal header); index type range is
+  validated when entries exist.
+
+## 5. Malformed Fixture Results (all safely rejected)
+
+| Fixture | Outcome expected and asserted |
+|---------|-------------------------------|
+| `malformed_pe_truncated_header.exe` | `Malformed(Pe, Truncated)` |
+| `malformed_pe_bad_optional_magic.exe` | `Malformed(Pe, InvalidHeader)` |
+| `malformed_pe_section_out_of_bounds.exe` | `Malformed(Pe, OutOfBounds)` |
+| `malformed_elf_bad_class` | `Malformed(Elf, InvalidHeader)` |
+| `malformed_elf_truncated_program_headers` | `Malformed(Elf, OutOfBounds)` |
+| `malformed_macho_bad_load_commands` | `Malformed(MachO, InvalidLoadCommands)` |
+| `malformed_zip_truncated.apk` | `Malformed(Zip, Truncated)` |
+| `malformed_zip_bad_central_directory.zip` | `Malformed(Zip, InvalidZipStructure)` |
+| `malformed_ar_partial_header.a` | `Malformed(Ar, Truncated)` |
+| `malformed_deb_bad_version.deb` | `Malformed(Deb, UnsupportedVariant)` |
+| `malformed_dmg_bad_version.dmg` | `Malformed(Dmg, InvalidHeader)` |
+
+Registry integration tests additionally assert that:
+
+- all 7 built-in candidates are unavailable;
+- none of the 25 detected fixtures can be planned for execution;
+- files whose detected `kind` is `Executable` still fail planning with
+  `NoRuntimeAvailable`;
+- containers with `architecture == None` fail with `ArchitectureUnknown`;
+- `DetectionOnly` and unavailable mock runtimes are never planned.
+
+## 6. Explicitly Not Claimed / Not Tested
+
+- No format is executable on Auralis OS. No installation flow exists.
+- No real-world Android APK/APKS/XAPK, real Debian/RPM distribution package, real
+  XAR package, real UDIF DMG, real Apple Mach-O binary, or real Windows
+  application was tested in committed fixtures. Host `notepad.exe` is the only
+  real-world application tested, conditionally on Windows.
+- No fuzzing, differential testing, or performance benchmarking has been
+  performed. Earlier docs claimed "100% accuracy", "false positive < 1%", and
+  "achieved" performance without evidence; those claims were removed.
+- No ZIP64, APK signature verification, manifest parsing, code signing, or
+  adversarial archive tests beyond the listed malformed fixtures.
+- No sandbox enforcement exists, so no sandbox security test is claimed as
+  passed.
 
 ---
 
-*Compatibility matrix version: 0.1*
+*Compatibility matrix version: 0.2 (evidence-based rewrite)*
 *Last updated: 2026-12-23*
-*Detection based on magic bytes only; execution capability separate and pending.*

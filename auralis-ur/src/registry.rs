@@ -315,20 +315,24 @@ impl Default for RuntimeRegistry {
     }
 }
 
+// Note: `RuntimeEntry::architectures` lists the guest/target-binary
+// architectures a runtime is designed to handle, not the host CPU it runs on.
+// Host requirements (for example Box64 and FEX only running on non-x86_64
+// hosts) are documented in docs/AUR_THIRD_PARTY_AUDIT.md and must be enforced
+// by a real availability probe when an integration exists.
+
 const PE_FORMATS: &[FormatId] = &[FormatId::Pe32, FormatId::Pe32Plus];
-const ELF64_FORMATS: &[FormatId] = &[FormatId::Elf64, FormatId::AppImage];
-const ELF_FORMATS: &[FormatId] = &[FormatId::Elf32, FormatId::Elf64, FormatId::AppImage];
+const ELF64_FORMATS: &[FormatId] = &[FormatId::Elf64];
+const ELF_FORMATS: &[FormatId] = &[FormatId::Elf32, FormatId::Elf64];
 const ANDROID_FORMATS: &[FormatId] = &[FormatId::Apk, FormatId::ApkSet, FormatId::Xapk];
 const MACHO_FORMATS: &[FormatId] = &[FormatId::MachO64, FormatId::MachOFat];
 
 const ARCH_X86_64: &[Architecture] = &[Architecture::X86_64];
 const ARCH_WINE: &[Architecture] = &[Architecture::X86_64, Architecture::X86];
-const ARCH_BOX64: &[Architecture] = &[
-    Architecture::Aarch64,
-    Architecture::RiscV64,
-    Architecture::PowerPc64,
-];
-const ARCH_FEX: &[Architecture] = &[Architecture::Aarch64];
+// Box64 translates x86_64 guest binaries to non-x86_64 hosts.
+const ARCH_BOX64: &[Architecture] = &[Architecture::X86_64];
+// FEX translates x86 and x86_64 guest binaries to ARM64 hosts.
+const ARCH_FEX: &[Architecture] = &[Architecture::X86, Architecture::X86_64];
 const ARCH_QEMU_USER: &[Architecture] = &[
     Architecture::X86,
     Architecture::X86_64,
@@ -373,7 +377,7 @@ const BUILTIN_CANDIDATES: [RuntimeEntry; 7] = [
     ),
     RuntimeEntry::new(
         "box64",
-        "Box64 (planned x86_64 user-mode translator)",
+        "Box64 (planned x86_64 user-mode translator for non-x86_64 hosts)",
         ELF64_FORMATS,
         ARCH_BOX64,
         Capability::SandboxedExecution,
@@ -381,7 +385,7 @@ const BUILTIN_CANDIDATES: [RuntimeEntry; 7] = [
     ),
     RuntimeEntry::new(
         "fex",
-        "FEX (planned x86/x86_64-on-ARM64 translator)",
+        "FEX (planned x86/x86_64 translator for ARM64 hosts)",
         ELF_FORMATS,
         ARCH_FEX,
         Capability::SandboxedExecution,
