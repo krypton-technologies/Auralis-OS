@@ -243,7 +243,6 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
-/// Panic handler - called if the kernel panics.
 /// Since `panic = "abort"` is set, this will abort instead of unwind.
 #[panic_handler]
 fn panic_handler(_info: &PanicInfo) -> ! {
