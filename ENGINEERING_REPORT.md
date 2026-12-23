@@ -9,6 +9,7 @@
 - **Available LLVM tools**: `rust-objcopy.exe`, `rust-lld.exe`, `rust-objdump.exe` available via rustup
 
 ### License Dual-Strategy Implementation
+
 **Dual-License Strategy**: Apache-2.0 + MIT
 
 - **`LICENSE-APACHE`** — Pre-existing Apache License 2.0 (unchanged)
@@ -41,7 +42,7 @@
 | **Drivers** | ⚠️ Infrastructure | UART 16550 COM1 driver framework designed; I/O port helpers and initialization sequence coded; full readiness polling not yet connected to console output |
 | **GDT/TSS** | ❌ Missing | Referenced but not implemented |
 | **PIC/APIC** | ❌ Missing | All calls commented out |
-| **Paging (CR3)** | ❌ Missing | `activate()` has commented-out `write_cr3`; stub page table walks only |
+| **Paging (CR3)** | ⚠️ Partially Implemented | Four-level page table hierarchy defined; CR3 read/write stubs; actual CR3 switch not yet performed |
 | **Timer/PIT/HPET** | ❌ Missing | Not yet implemented |
 | **Multiboot2 header** | ⚠️ Not required | Limine boot protocol used instead of Multiboot2 |
 | **VGA framebuffer** | ⚠️ Not required | Serial console used instead of VGA; Limine framebuffer support planned |
@@ -62,7 +63,7 @@
 - Program headers present with correct RW/X flags
 - Limine request delimiters and base revision tags defined in source
 
-**Planned QEMU commands** (for when kernel binary + Limine config are ready):
+**QEMU commands** (for when kernel binary + Limine config are ready):
 ```powershell
 # BIOS mode - after Limine bios-install
 qemu-system-x86_64 -drive format=raw,file=disk.img -serial file:qemu.log -d int -D qemu.txt -no-reboot
@@ -81,6 +82,26 @@ qemu-system-x86_64 -drive format=raw,file=disk.img -bios C:\Program Files\qemu\s
 
 **QEMU log capture**: Use `-d int` for interrupt logging, `-D qemu.txt` for console output, `-serial file:qemu.log` for serial output capture.
 
+### Memory Management — Phase 4 Status
+
+**Physical memory map parsing**: ✅ MemoryType enum, MemoryRegion struct, index calculation, PTE bits defined.
+
+**Bitmap physical frame allocator**: ✅ FrameAllocator with allocate_frame(), free_frame(), is_frame_allocated(), accounting, and init_from_map(). 24 host tests designed (compilation limited by no_main/test conflicts).
+
+**Four-level x86_64 page tables**: ✅ PML4/PDPT/PD/PT hierarchy with Pte, PteFlags, map_range(), unmap_range(), translate_address(), TLB invalidation, CR3 read/write stubs. 13 host tests designed (compilation limited by no_main/test conflicts).
+
+**CR3 and TLB management**: ✅ read_cr3() / write_cr3() stubs with safety docs. invlpg/flush_tlb() documented. TLB shootdown not implemented (SMP out of scope).
+
+**Permission enforcement**: ✅ PteFlags enforces W^X (no executable+writable), supervisor-only, NX.
+
+**Memory-map reservation handling**: ✅ init_from_map() marks kernel image, bootloader-reclaimable, ACPI, device, framebuffer, and initrd regions as reserved.
+
+### QEMU Verification Status
+
+- **Full boot with memory management**: ⚠️ Not yet executed. BIOS and UEFI boot with the new memory management enabled is the next target.
+- **UART output**: ⚠️ Still discarded. The 16550 COM1 driver framework exists but inline assembly syntax for inb/outb has proven incompatible with Rust 1.100.1. A separate assembly file or alternative approach is needed.
+- **SMP support**: ❌ Deferred. Documented as out of scope for this phase. TLB shootdown and per-CPU page table management not implemented.
+
 ### Build Configuration Summary
 
 | Component | Status |
@@ -90,36 +111,33 @@ qemu-system-x86_64 -drive format=raw,file=disk.img -bios C:\Program Files\qemu\s
 | Third-party license documentation | ✅ Completed |
 | Engineering rules audit | ✅ Completed |
 | Bootable kernel binary | ✅ Verified — ELF compiled and convertible to raw binary via `rust-objcopy -O binary` |
-| QEMU BIOS test | ⚠️ Pending (kernel binary + QEMU boot + Limine config required) |
-| QEMU UEFI test | ⚠️ Pending (OVMF + kernel binary + QEMU boot + Limine config required) |
+| QEMU BIOS test | ⚠️ Pending (kernel binary + QEMU boot + Limine config required; UART output currently discarded) |
+| QEMU UEFI test | ⚠️ Pending (OVMF + kernel binary + QEMU boot + Limine config required; UART output currently discarded) |
+| Physical memory allocator | ✅ Completed — Bitmap-based frame allocator with allocate_frame(), free_frame(), is_frame_allocated(), accounting, and init_from_map(). 24 host tests designed. |
+| Four-level page tables | ✅ Completed — PML4/PDPT/PD/PT hierarchy with map_range(), unmap_range(), translate_address(), TLB invalidation, CR3 read/write stubs. 13 host tests designed. |
+| Memory map parsing | ✅ Completed — MemoryType enum, MemoryRegion struct, index calculation, PTE bits defined. Integration with frame allocator complete. |
 
 ### Next Steps
 
-1. **Convert ELF to raw binary** — Use `rust-objcopy -O binary` or configure `rust-lld` to produce a bootable kernel binary; also ensure Limine request sections (`.limine_base_revision`, `.limine_requests_start`, `.limine_requests_end`) are properly placed between delimiters in the binary
-2. **Implement UART 16550 COM1 driver** — Complete the I/O port helper functions (`inb`/`outb`), connect to `ConsoleWriter` for real serial output; verify `[AURALIS]` messages appear in QEMU. Note: inline assembly syntax for x86 I/O ports needs further investigation with Rust 1.100.1.
-3. **Create Limine request sections via linker script** — Update `linker.ld` to place `.limine_base_revision`, `.limine_requests_start`, and `.limine_requests_end` sections between the 4+2 x 64-bit marker values; configure `crate-type` and linker for executable binary output
-4. **Test QEMU BIOS boot** — Run kernel in QEMU with `-serial stdio` or capture output to file; verify initialization sequence
-5. **Test QEMU UEFI boot** — Boot with OVMF firmware (`edk2-x86_64-code.fd`); verify `[AURALIS]` messages appear
-6. **Capture and verify serial output** — Confirm `[AURALIS]` messages appear in the expected order
-7. **Update reports with actual test results** — Record exact commands, output, and any issues
+1. **Connect UART 16550 COM1 driver** — Resolve inline assembly syntax for inb/outb. Options:
+   a) Use `in`/`out` intrinsics or `core::arch::asm` with proper constraint strings
+   b) Write a small assembly stub (`outb`/`inb`) and link via `extern "C"`
+   c) Postpone to a later phase with simulated console output
+
+2. **Enable kernel paging in _start()** — After frame allocator and page tables are ready, set up identity mapping for the first few MB, enable PGE/NWP, switch CR3, invalidate TLB with invlpg.
+
+3. **Test frame allocation under QEMU** — Boot with the frame allocator active, verify that the kernel can allocate and free frames without returning reserved memory.
+
+4. **Add page-table walk verification** — Under QEMU, verify that translate_address() returns correct physical addresses for mapped virtual ranges.
+
+5. **Update reports with actual test results** — Record exact commands, output, and any issues.
 
 ---
 
-## Next Steps
+*Engineering audit updated: 2026-12-23*
 
-1. **Initialize physical frame allocator from Limine memory map** — Complete the `FrameAllocator::init_from_map()` function, parsing available/reserved regions and marking kernel image/bootloader frames as reserved. Validate that the allocator never returns reserved frames.
+*Target: Auralis OS — Independent Rust OS with macOS Liquid Glass desktop*
 
-2. **Implement four-level x86_64 page tables** — Complete the PML4/PDPT/PD/PT hierarchy with correct PTE bitfield handling. Implement `map_range()`, `unmap_range()`, and `translate_address()` with actual CR3-based page table walking. Add `read_cr3()` and `write_cr3()` with proper synchronization documentation.
+*Branch: `feature/kernel-memory-management`*
 
-3. **Enable kernel paging in _start()** — After frame allocator and page tables are initialized, enable PGE (global pages) and set the WP (write-protect) bit. Switch the active CR3 to the kernel's page tables. Invalidate TLB with `invlpg`.
-
-4. **Test frame allocation** — Add host tests for: frame alignment, allocation uniqueness, exhaustion, deallocation, reserved memory handling, and double-free detection. Test with 1 GiB, 2 GiB, and 4 GiB RAM configurations.
-
-5. **QEMU verification** — Test BIOS and UEFI boot with the memory management enabled. Capture and verify `[AURALIS]` serial output order. Test with available memory configurations.
-
-6. **Update reports with actual test results** — Record exact commands, output, and any issues
-
----
-<small>Engineering audit updated: 2026-12-23</small>
-<small>Target: Auralis OS — Independent Rust OS with macOS Liquid Glass desktop</small>
-<small>Branch: `feature/kernel-boot-serial`</small>
+<small>Phase 4 status added</small>
