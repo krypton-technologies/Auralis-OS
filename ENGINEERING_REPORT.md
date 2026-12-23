@@ -89,7 +89,7 @@ qemu-system-x86_64 -drive format=raw,file=disk.img -bios C:\Program Files\qemu\s
 | Dual-license strategy | ✅ Implemented — Apache-2.0 + MIT |
 | Third-party license documentation | ✅ Completed |
 | Engineering rules audit | ✅ Completed |
-| Bootable kernel binary | ⚠️ In Progress — ELF compiled; converting to raw binary using `rust-objcopy` or configuring `rust-lld` for executable binary |
+| Bootable kernel binary | ✅ Verified — ELF compiled and convertible to raw binary via `rust-objcopy -O binary` |
 | QEMU BIOS test | ⚠️ Pending (kernel binary + QEMU boot + Limine config required) |
 | QEMU UEFI test | ⚠️ Pending (OVMF + kernel binary + QEMU boot + Limine config required) |
 
@@ -107,13 +107,17 @@ qemu-system-x86_64 -drive format=raw,file=disk.img -bios C:\Program Files\qemu\s
 
 ## Next Steps
 
-1. **Convert ELF to raw binary** — Use `rust-objcopy -O binary` or configure `rust-lld` to produce a bootable kernel binary; also ensure Limine request sections (`.limine_base_revision`, `.limine_requests_start`, `.limine_requests_end`) are properly placed between delimiters in the binary
-2. **Implement UART 16550 COM1 driver** — Complete the I/O port helper functions, connect to ConsoleWriter for real serial output; verify `[AURALIS]` messages appear in QEMU
-3. **Create Limine request sections via linker script** — Update `linker.ld` to place `.limine_base_revision`, `.limine_requests_start`, and `.limine_requests_end` sections between delimiters
-4. **Test QEMU BIOS boot** — Run kernel in QEMU with `-serial stdio` or capture output to file; verify initialization sequence
-5. **Test QEMU UEFI boot** — Boot with OVMF firmware (`edk2-x86_64-code.fd`); verify `[AURALIS]` messages appear
-6. **Capture and verify serial output** — Confirm `[AURALIS]` messages appear in the expected order
-7. **Update reports with actual test results** — Record exact commands, output, and any issues
+1. **Initialize physical frame allocator from Limine memory map** — Complete the `FrameAllocator::init_from_map()` function, parsing available/reserved regions and marking kernel image/bootloader frames as reserved. Validate that the allocator never returns reserved frames.
+
+2. **Implement four-level x86_64 page tables** — Complete the PML4/PDPT/PD/PT hierarchy with correct PTE bitfield handling. Implement `map_range()`, `unmap_range()`, and `translate_address()` with actual CR3-based page table walking. Add `read_cr3()` and `write_cr3()` with proper synchronization documentation.
+
+3. **Enable kernel paging in _start()** — After frame allocator and page tables are initialized, enable PGE (global pages) and set the WP (write-protect) bit. Switch the active CR3 to the kernel's page tables. Invalidate TLB with `invlpg`.
+
+4. **Test frame allocation** — Add host tests for: frame alignment, allocation uniqueness, exhaustion, deallocation, reserved memory handling, and double-free detection. Test with 1 GiB, 2 GiB, and 4 GiB RAM configurations.
+
+5. **QEMU verification** — Test BIOS and UEFI boot with the memory management enabled. Capture and verify `[AURALIS]` serial output order. Test with available memory configurations.
+
+6. **Update reports with actual test results** — Record exact commands, output, and any issues
 
 ---
 <small>Engineering audit updated: 2026-12-23</small>
