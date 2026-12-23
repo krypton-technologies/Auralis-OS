@@ -1,7 +1,7 @@
 # Auralis Universal Runtime — Compatibility Matrix
 
 **Status date:** 2026-12-23
-**Branch:** `feature/aur-universal-runtime`
+**Branch:** `feature/aur-elf-loader` (built on `feature/aur-universal-runtime`)
 
 This matrix records what AUR can actually do today, supported by tests that were
 actually executed. Status words are used strictly:
@@ -10,11 +10,13 @@ actually executed. Status words are used strictly:
 |------|---------|
 | **Detection — implemented/tested** | `detect()`/`detect_file()` recognizes the format via magic bytes and structural validation; covered by committed fixture tests that passed. |
 | **Inspection — partial** | Only header metadata listed here is extracted. No payload, manifest, signature, or decompression analysis. |
+| **ELF64 loader foundation — implemented/tested (interfaces + mocks only)** | `elf` parses/validates/plans static x86_64 ELF64 `ET_EXEC` executables, maps through caller-supplied `MemoryMapper`, and prepares initial stack/entry state. No real kernel-backed mapper/handoff exists and no ELF is executed. |
 | **Installation** | Not implemented for any format. |
 | **Execution** | Not implemented for any format. Every runtime candidate reports `Unavailable(NotImplemented)`. |
 
 Detection never implies execution. A file detected as `Executable` still cannot
-be run on Auralis OS today.
+be run on Auralis OS today. A successful ELF validation/load plan likewise
+never implies execution.
 
 ## 1. Recorded Test Environment and Results
 
@@ -25,27 +27,30 @@ Run on 2026-12-23 on the Windows development host.
   libs unavailable, so tests are linked with the `x86_64-pc-windows-gnu` target
   using MinGW-w64 runtime/import libraries in a temporary directory)
 - Test fixtures regenerated with `auralis-ur/tools/generate_fixtures.ps1` and
-  `auralis-ur/tools/generate_real_fixtures.ps1`
+  `auralis-ur/tools/generate_real_fixtures.ps1` (fixtures are marked `-text` in
+  `.gitattributes` so Windows checkout/CRLF conversion cannot alter byte-exact
+  inputs such as `malformed_ar_partial_header.a`)
 
-### 1.1 Test run (44 tests + 0 doc-tests, all passed)
+### 1.1 Test run (63 tests + 0 doc-tests, all passed)
 
 PowerShell command actually used (from repository root):
 
 ```powershell
 $mg = 'C:\Users\user\AppData\Local\Temp\opencode\mingwlibs\x\mingw64\lib'
 $env:RUSTFLAGS = "-C linker=rust-lld -C link-self-contained=no -C link-arg=$mg\crt2.o -L native=$mg -L native=$mg\gcc\x86_64-w64-mingw32\14.2.0"
-cmd /c "cargo test --manifest-path auralis-ur\Cargo.toml --target x86_64-pc-windows-gnu 2>&1"
+cmd /c "cargo test --manifest-path auralis-ur\Cargo.toml --target x86_64-pc-windows-gnu --no-fail-fast 2>&1"
 ```
 
-Recorded results:
+Recorded results (latest run; wall times vary slightly between runs):
 
 | Test binary | Passed | Failed | Ignored | Filtered | Time |
 |-------------|-------:|-------:|--------:|---------:|-----:|
-| Unit tests (`src/lib.rs`: 18 detect + 7 registry) | 25 | 0 | 0 | 0 | 0.28s |
-| `tests/detection_tests.rs` | 13 | 0 | 0 | 0 | 0.10s |
-| `tests/registry_tests.rs` | 6 | 0 | 0 | 0 | 0.04s |
+| Unit tests (`src/lib.rs`: 18 detect + 7 registry) | 25 | 0 | 0 | 0 | 0.01s |
+| `tests/detection_tests.rs` | 13 | 0 | 0 | 0 | 0.18s |
+| `tests/elf_loader_tests.rs` | 19 | 0 | 0 | 0 | 0.04s |
+| `tests/registry_tests.rs` | 6 | 0 | 0 | 0 | 0.02s |
 | Doc-tests | 0 | 0 | 0 | 0 | 0.00s |
-| **Total** | **44** | **0** | **0** | **0** | |
+| **Total** | **63** | **0** | **0** | **0** | |
 
 Notes:
 
@@ -58,14 +63,17 @@ Notes:
 - Stderr progress output from Cargo caused PowerShell to flag native-command
   output in some shells, so the command is wrapped in `cmd /c` for a clean exit
   code. The test process itself reported `test result: ok`.
+- All 19 ELF loader tests use a mock in-memory `MemoryMapper` and a mock
+  `ExecutionHandoff`. They prove parsing/validation/planning/mapping/stack
+  behavior and cleanup; **no test enters user mode or executes an ELF file**.
 
 ### 1.2 Build/check verification (all passed)
 
 | Command | Scope | Result |
 |---------|-------|--------|
-| `cargo check --manifest-path auralis-ur\Cargo.toml --lib --offline` | Detection + registry with default `std` feature on host | Passed (exit 0) |
-| `cargo check --manifest-path auralis-ur\Cargo.toml --no-default-features --lib --target x86_64-unknown-none` | `no_std`, allocation-free core | Passed (exit 0) |
-| `cargo build --target x86_64-unknown-none` | Kernel package unchanged | Passed (exit 0); emits pre-existing warning `unused manifest key: target.x86_64-unknown-none.crate-type` |
+| `cargo check --manifest-path auralis-ur\Cargo.toml --lib --offline` | Detection + registry + ELF loader foundation with default `std` feature on host | Passed (exit 0) |
+| `cargo check --manifest-path auralis-ur\Cargo.toml --no-default-features --lib --offline --target x86_64-unknown-none` | `no_std`, allocation-free detection/registry/ELF loader core | Passed (exit 0) |
+| `cargo build --target x86_64-unknown-none --offline` | Kernel package unchanged | Passed (exit 0); emits pre-existing warning `unused manifest key: target.x86_64-unknown-none.crate-type` |
 
 No kernel source or manifest changes were part of AUR work.
 
@@ -108,7 +116,86 @@ Explicitly not detected / intentionally rejected:
 - Files with unrecognized signatures, empty files, random data, plain text with
   `.exe` extension → `Unknown`.
 
-## 3. Runtime Availability Matrix
+## 3. ELF64 Loader Foundation Matrix (implemented and tested)
+
+The `auralis-ur/src/elf/` module implements a static x86_64 ELF64 loader
+**foundation**. It is `no_std`, fixed-capacity during parse/validate/plan, and
+never performs I/O or executes code. Integration tests use a mock in-memory
+mapper and mock handoff; no real kernel mapper/handoff backend exists.
+
+### 3.1 Supported input subset
+
+| Input property | Accepted | Evidence |
+|----------------|----------|----------|
+| ELF class/data/version | ELF64 little-endian, identification version 1, header version 1 | Real fixture `elf64_x86_64_real_executable`; synthetic cases |
+| Type / machine / OSABI | `ET_EXEC`, `EM_X86_64`, OSABI System V (0) or GNU/Linux (3) | Real fixture accepted; `ET_DYN`/`ET_REL`/ARM/PPC BE/unknown OSABI rejected |
+| Program headers | 1–128 headers; standard 56-byte entries (or larger stride, bounded); extended numbering rejected | Parser/validator tests |
+| Loadable segments | 1–32 `PT_LOAD`, non-empty `p_memsz`, `p_filesz <= p_memsz`, in-bounds file range, page-congruent `p_vaddr`/`p_offset`, non-overlapping page mappings, within `[0x1000, 0x0000_8000_0000_0000)`, no overlap with stack reservation | Real fixture plan + synthetic rejection tests |
+| Alignment | `p_align` 0/1 or power of two ≤ 1 GiB; congruence enforced; file-backed segments page-congruent | Alignment tests |
+| Permissions | `PF_R/W/X` flags with at least one bit; W+X refused; `PT_GNU_STACK` executable refused | Permission/stack tests |
+| Entry point | Non-zero, inside file-backed portion of an executable `PT_LOAD` (not its BSS tail) | Entry-point tests + real fixture |
+| Unsupported features | `PT_INTERP`, `PT_DYNAMIC`, `PT_TLS`, dynamic linking, shared objects, PIE/relocations, TLS, other architectures rejected | Fixture + synthetic tests |
+| Section headers | Optional; if present, table metadata must be structurally valid; extended numbering refused | Section-metadata tests + real fixture (no section table) |
+| File size limits | Image segment mappings capped by `max_image_bytes` (default 512 MiB); stack args/env must fit configured 8 MiB stack by default | Config/size tests |
+
+### 3.2 Implemented behavior status
+
+| Feature | Status | Details |
+|---------|--------|---------|
+| Bounded ELF64 header/program-header parsing | **Implemented + tested** | `parse.rs`; checked arithmetic, `get(..)`, no allocation |
+| Structural/security validation | **Implemented + tested** | `validate.rs`; rejects malformed/overflowing/overlapping/W+X/dynamic/TLS/invalid-entry inputs with specific `ElfError` |
+| Load-plan generation | **Implemented + tested** | `plan.rs`; page-aligned `LoadSegment`s, BSS ranges, stack plan, image-size limit |
+| Mapping pipeline + permissions | **Implemented + tested against mock** | `LoadPlan::map` maps all segments RW+NX, zeroes page range, copies bounded file slice, zeroes BSS, then `protect`s final permissions; failure cleanup unmaps reverse-order; no direct file→executable mapping |
+| Mapped-image metadata/cleanup | **Implemented + tested against mock** | `MappedElf` tracks fixed max 33 regions; `release` consumes metadata and unmaps everything best-effort |
+| Initial stack layout | **Implemented + tested against mock** | `setup_initial_stack`: argc, argv/envp pointers + NULLs, auxv, strings, 16-byte RSP alignment; default stack 8 MiB + one-page guard; non-executable RW mapping; rejects NUL/malformed env/overflow/duplicate setup |
+| Execution handoff interface | **Interface only + tested with mock** | `EntryState` + `ExecutionHandoff::enter`; `PreparedProcess::enter` delegates to caller; no real ring-3 transition |
+| Real kernel-backed mapper/handoff | **Not implemented** | No production `MemoryMapper` or `ExecutionHandoff`; registry stays `Unavailable(NotImplemented)` |
+| Dynamic linking / shared libraries / PIE / relocations / TLS | **Not implemented** | Explicitly rejected today; future work |
+| `AT_RANDOM` and entropy-dependent auxv | **Not implemented** | Intentionally omitted rather than fabricated; requires kernel entropy service |
+| Actual ELF execution on Auralis OS | **Not implemented / impossible today** | No bootable kernel execution substrate; no real ELF was executed |
+
+### 3.3 Loader test coverage (19 tests)
+
+- Real fixture: parse → validate → plan → mock map → stack setup → mock
+  handoff → release for `elf64_x86_64_real_executable` (entry `0x201130`,
+  two `PT_LOAD` pages, `AT_PHDR=0x200040`, no `AT_RANDOM`, mock handoff records
+  state but never runs code).
+- Synthetic valid ELF64 with BSS: verifies file bytes, BSS zeroing, and page
+  padding zeroing.
+- Rejections: magic/truncation/class/endian/version/header size; program-header
+  table offset/entry size/overflow/unbounded table/count/extended numbering;
+  section-header metadata; unsupported machine/type/OSABI (including real
+  ELF32 ARM, PPC64 BE object, real ELF64 `.o` and `.so`); dynamic linking
+  (`PT_INTERP`/`PT_DYNAMIC`), `PT_TLS`, executable `PT_GNU_STACK`; out-of-bounds
+  file ranges, integer overflow in offsets/sizes/addresses/page rounding; null
+  guard and user-address end; invalid flags/W+X/`p_filesz > p_memsz`;
+  alignment values/congruence; overlapping segment pages; entry point zero/
+  outside executable/file-backed range/BSS/data; config/stack overlap; invalid
+  args/env and stack overflow; double stack setup; mock mapper failures at
+  map/zero/protect with complete region cleanup; permission contract (W+X
+  rejected); truncation between plan and map.
+
+### 3.4 Kernel prerequisites for execution (audit result)
+
+Audit of `src/kernel.rs` and `kernel/` found no usable execution substrate. See
+`docs/AUR_ARCHITECTURE.md` §4.1.1 for evidence; summary:
+
+| Capability | Status |
+|------------|--------|
+| Bootable kernel/bootloader | Missing (root builds staticlib; `_start` discards output and spin-loops; submodules unwired/incomplete) |
+| Active paging / PTE installation / CR3 activation | Missing (`map_page` no-op; CR3 write commented; stub readers; allocator is cursor stub) |
+| Separate user address spaces | Missing |
+| Executable/non-executable mappings | Missing in active page tables |
+| User stack mapping | Missing in kernel |
+| Ring-3 entry (GDT/TSS/iret) | Missing |
+| Process creation/termination | Missing (stub comments) |
+| Scheduler/context switch | Missing (stub comments) |
+| Syscall interface | Missing (stub comments) |
+| Interrupts/IDT bring-up | Incomplete/unwired (`IsrRegistry` uses `Box` in `no_std`, no IDT loading) |
+| Filesystem/executable access | Missing (stub comments) |
+| Entropy source (`AT_RANDOM`) | Missing |
+
+## 4. Runtime Availability Matrix
 
 The built-in registry (`RuntimeRegistry::with_builtin_candidates()` and
 `Default`) contains exactly these candidates. **Every one is
@@ -117,7 +204,7 @@ detected fixture (tested by `no_detected_fixture_can_be_planned_for_execution`).
 
 | Runtime id | Design intent | Formats list | Guest architectures list | Availability |
 |------------|---------------|--------------|--------------------------|--------------|
-| `linux-elf-native` | Planned native ELF64 loader | `elf64` | x86_64 | `Unavailable(NotImplemented)` |
+| `linux-elf-native` | Planned native ELF64 loader (static loader foundation exists; kernel-backed backend/probe missing) | `elf64` | x86_64 | `Unavailable(NotImplemented)` |
 | `wine` | Planned Windows PE compatibility layer | `pe32`, `pe32plus` | x86_64, x86 | `Unavailable(NotImplemented)` |
 | `box64` | Planned x86_64 translator on non-x86_64 hosts | `elf64` | x86_64 (guest) | `Unavailable(NotImplemented)` |
 | `fex` | Planned x86/x86_64 translator on ARM64 hosts | `elf32`, `elf64` | x86, x86_64 (guest) | `Unavailable(NotImplemented)` |
@@ -137,15 +224,19 @@ Key limits of the current registry:
   `ExecutionError::ArchitectureUnknown` before runtime matching.
 - A mock `Available` entry injected in tests proves the matching/planning code
   works; it is not production availability.
+- The ELF64 loader foundation (§3) is not a real execution backend; it cannot
+  make `linux-elf-native` available until a kernel-backed mapper/handoff and
+  sandbox exist.
 
-| Capability | Detected formats | Installable? | Executable on Auralis OS? |
-|------------|------------------|--------------|---------------------------|
+| Capability | Scope | Installable? | Executable on Auralis OS? |
+|------------|-------|--------------|---------------------------|
 | Identification (`DetectionOutcome::Detected`) | 17 `FormatId` variants listed above | No | No |
 | Inspection | Header metadata subset listed in §2 | No | No |
+| Static ELF64 loader foundation | ELF64 `ET_EXEC` x86_64 static subset; mock mapper/handoff only | No | No |
 | Sandboxed execution | None | No | No |
 | Desktop UI | None (design only: `docs/AUR_DESKTOP_INTEGRATION.md`) | No | No |
 
-## 4. Validation Details and Known Limits
+## 5. Validation Details and Known Limits
 
 ### PE32 / PE32+
 
@@ -212,7 +303,7 @@ Key limits of the current registry:
 - RPM fixture has zero index entries (valid minimal header); index type range is
   validated when entries exist.
 
-## 5. Malformed Fixture Results (all safely rejected)
+## 6. Malformed Fixture Results (all safely rejected)
 
 | Fixture | Outcome expected and asserted |
 |---------|-------------------------------|
@@ -237,9 +328,18 @@ Registry integration tests additionally assert that:
 - containers with `architecture == None` fail with `ArchitectureUnknown`;
 - `DetectionOnly` and unavailable mock runtimes are never planned.
 
-## 6. Explicitly Not Claimed / Not Tested
+## 7. Explicitly Not Claimed / Not Tested
 
 - No format is executable on Auralis OS. No installation flow exists.
+- **No ELF binary was executed**, including `elf64_x86_64_real_executable`.
+  Loader tests stop at mock mapping/stack preparation and mock handoff; no
+  kernel process or ring-3 transition exists.
+- No dynamic linking, shared-library loading, PIE/relocation processing, TLS,
+  interpreter loading, `AT_RANDOM`, ASLR, or syscall/exit path was tested or
+  implemented.
+- No real kernel-backed `MemoryMapper` or `ExecutionHandoff` implementation was
+  added; kernel paging, user-mode entry, interrupts, process, scheduler, syscall,
+  filesystem, and entropy prerequisites are missing (see §3.4).
 - No real-world Android APK/APKS/XAPK, real Debian/RPM distribution package, real
   XAR package, real UDIF DMG, real Apple Mach-O binary, or real Windows
   application was tested in committed fixtures. Host `notepad.exe` is the only
@@ -254,5 +354,5 @@ Registry integration tests additionally assert that:
 
 ---
 
-*Compatibility matrix version: 0.2 (evidence-based rewrite)*
+*Compatibility matrix version: 0.3 (adds ELF64 loader foundation evidence)*
 *Last updated: 2026-12-23*

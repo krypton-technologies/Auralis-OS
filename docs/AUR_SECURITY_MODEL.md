@@ -1,13 +1,15 @@
 # Auralis Universal Runtime — Security Model
 
 **Status date:** 2026-12-23
-**Branch:** `feature/aur-universal-runtime`
+**Branch:** `feature/aur-elf-loader` (built on `feature/aur-universal-runtime`)
 
 This document distinguishes the security properties **implemented in the
-current detection/registry foundation** from the **planned strict-by-default
-sandbox**, which does not exist in code yet. Nothing in this document should be
-read as claiming that untrusted applications can currently be executed safely;
-they cannot be executed at all.
+current detection/registry/ELF-loader-foundation code** from the **planned
+strict-by-default sandbox**, which does not exist in code yet. The ELF64 loader
+foundation hardens parsing, validation, mapping requests, and stack layout, but
+has no real kernel backend and no privilege transition. Nothing in this
+document should be read as claiming that untrusted applications can currently
+be executed safely; they cannot be executed at all.
 
 ## 1. Security Principles
 
@@ -30,7 +32,7 @@ they cannot be executed at all.
 6. **No false assurance.** Unavailable runtimes are reported as unavailable with
    a reason; security tests are not claimed unless executed.
 
-## 2. Implemented Today (Detection and Registry Hardening)
+## 2. Implemented Today (Detection, Registry, and ELF Loader Foundation Hardening)
 
 ### 2.1 Parser safety
 
@@ -83,18 +85,76 @@ hardened (open, then `fstat` the handle, then read a bounded amount).
   `Unavailable(UnavailableReason::NotImplemented)`.
 - `can_execute` / `available_for` / `plan_execution` require genuine
   availability and `Capability::SandboxedExecution`; no code in `auralis-ur`
-  launches processes, maps binaries, or calls a kernel loader.
+  launches processes or calls a kernel loader. The ELF64 loader foundation only
+  issues mapping requests through the caller-supplied `MemoryMapper` trait (mock
+  only in tests) and an `ExecutionHandoff` trait (no real implementation).
 - `ExecutionPlan` carries `sandbox_required: true` and
   `permissions_required: true`; planning still produces no execution today, and
   the built-in registry rejects every detected fixture.
 - Availability is designed to come from a real probe in a future integration,
   not from a hard-coded flag or UI preference.
 
-### 2.4 What is *not* protected yet
+### 2.4 ELF64 loader foundation hardening (implemented and tested; mock mappings only)
+
+`auralis-ur/src/elf/` treats ELF bytes as hostile input and enforces the
+following properties before and during any mapping request:
+
+- **Fail-closed ELF validation.** Only static x86_64 `ET_EXEC` ELF64 little-
+  endian executables are accepted. Malformed/unsupported inputs fail with
+  specific `ElfError` values and are never partially mapped. Checked arithmetic
+  and bounds-checked slices cover header/table offsets, entry sizes, segment
+  file ranges, virtual address plus memory size, and page rounding.
+- **Bounded resource use.** Parsing/validation/planning is allocation-free and
+  capped at 128 program headers, 32 `PT_LOAD` segments, 1 GiB `p_align`, a
+  default 512 MiB mapped-image limit, and a fixed 33-region metadata table.
+  Segments must map inside the canonical lower user half and above a null guard
+  page (`0x1000`).
+- **W^X enforcement.** `PT_LOAD` segments requesting write+execute are rejected;
+  executable `PT_GNU_STACK` is rejected. The `MemoryMapper` contract forbids
+  writable+executable mappings, and tests assert every `Map`/`Protect` operation
+  uses safe permissions. For each segment the loader first maps the page range
+  read/write and non-executable, zeroes it, copies the bounded file slice, zeroes
+  BSS, and only then applies final permissions with `protect`. **File bytes are
+  never mapped directly into executable memory.**
+- **Overlap, alignment, and entry checks.** Page-overlapping `PT_LOAD` mappings,
+  segments overlapping the stack reservation, misaligned/non-congruent
+  `p_vaddr`/`p_offset`, invalid `p_align`, and entry points that are zero or
+  outside the file-backed portion of an executable segment (including BSS) are
+  rejected.
+- **Unsupported features refused.** `ET_DYN`/`ET_REL`, `PT_INTERP`,
+  `PT_DYNAMIC`, `PT_TLS`, non-x86_64 machines, unsupported class/endianness/
+  OSABI, extended numbering, and invalid optional section-header metadata are
+  rejected rather than ignored.
+- **Cleanup on failure.** Mapping, zeroing, copying, permission changes, and
+  stack setup are failure-checked; partial mappings are unmapped in reverse
+  order best-effort. `MappedElf::release` consumes mapping metadata so stale
+  metadata cannot be reused; duplicate stack setup is refused. Mock failure tests
+  cover map/zero/protect and invalid stack-input paths.
+- **Stack-layout validation.** The stack is mapped read/write, non-executable,
+  with an unmapped guard page. Side-effecting non-executable stack is refused.
+  Args/env reject interior NUL bytes and malformed env entries (`KEY=VALUE` with
+  non-empty key required); stack size arithmetic is checked and overflows are
+  rejected. `%rsp` is 16-byte aligned. `AT_RANDOM` is intentionally omitted
+  because no kernel entropy source exists; the loader does not fabricate random
+  bytes.
+
+**Important boundary:** these guarantees are enforced only by the loader code
+and by whatever implements `MemoryMapper`/`ExecutionHandoff`. The repository
+contains only mock implementations used by tests. There is no kernel-backed
+address space, page-table enforcement, ring-3 transition, syscall mediation, or
+sandbox around the loader. `linux-elf-native` remains
+`Unavailable(NotImplemented)`.
+
+### 2.5 What is *not* protected yet
 
 There is **no** sandbox, syscall filter, permission database, path mediation,
 network isolation, resource limiter, audit log, or crash-isolation mechanism in
-the repository. No application can be executed by AUR, so these protections are
+the repository. No real `MemoryMapper`/`ExecutionHandoff` backend, kernel user-
+mode isolation, process address-space isolation, ASLR, `AT_RANDOM`, demand
+paging, or syscall/exit path exists. A malicious caller-supplied mapper could
+violate the documented `MemoryMapper` contract; kernel/hardware enforcement is
+future work. Dynamic linking/shared libraries and TLS are unsupported and
+rejected. No application can be executed by AUR, so the sandbox protections are
 not merely bypassable — they are absent. Section 3 is design only.
 
 ## 3. Planned Sandbox Model (NOT IMPLEMENTED)
@@ -170,14 +230,18 @@ Planned properties:
 
 | Threat | Vector | Current mitigation (now) | Required future mitigation |
 |--------|--------|--------------------------|----------------------------|
-| Malicious executable | User opens untrusted binary | No execution path; detection only; registry always unavailable | Sandbox + explicit permissions + runtime isolation |
-| Parser exploit (memory corruption/DoS) | Crafted PE/ELF/Mach-O/ZIP/etc. | Memory-safe Rust, bounded loops, checked arithmetic, size cap, malformed rejection tests | Fuzzing, streaming limits, ongoing parser hardening |
+| Malicious executable | User opens untrusted binary | No execution path; detection and static loader planning only; registry always unavailable | Sandbox + explicit permissions + runtime isolation |
+| Parser exploit (memory corruption/DoS) | Crafted PE/ELF/Mach-O/ZIP/etc. | Memory-safe Rust, bounded loops, checked arithmetic, size caps, malformed rejection tests | Fuzzing, streaming limits, ongoing parser hardening |
+| Malicious ELF headers/segments | Crafted ELF64 offsets, sizes, alignment, overlaps, entry, flags | Checked arithmetic, fixed caps, W^X/stack/entry/overlap/alignment rejection, `ElfError` tests | Fuzz loader parsing/validation; keep fail-closed defaults |
+| File bytes directly executable | Loader maps file content executable | Two-phase map RW+NX → zero/write/BSS → `protect`; W+X refused in validation and mapper contract; tests assert safe permissions for every map/protect | Kernel/hardware page-permission enforcement in real backend |
+| Partial mapping leak on failure | Mapper/stack operation fails midway | Reverse-order best-effort cleanup on every error path; `MappedElf::release` consumes metadata; mock failure tests | Real backend error-injection tests once mapper exists |
+| Stack/argument injection or overflow | Args/env with NUL, malformed env, oversized layout | NUL/env-format validation, checked layout arithmetic, bounded stack, guard page; no `AT_RANDOM` fabricated | Kernel entropy for `AT_RANDOM`, real stack growth/guard enforcement |
 | Extension spoofing | `.exe`/`.txt` mismatch | Extension ignored; spoofing fixtures tested | Preserve content-based detection in UI and MIME handling |
-| Unsupported variant confusion | ZIP64, multi-disk, Java `CAFEBABE`, DOS MZ | Explicit `UnsupportedVariant`/`Unknown` outcomes, tested | Keep fail-closed defaults as formats evolve |
-| Filesystem data leakage | Runtime reads host files | No runtime executes | Filesystem isolation + path mediation + default-deny |
+| Unsupported variant confusion | ZIP64, multi-disk, Java `CAFEBABE`, DOS MZ, dynamic ELF | Explicit `UnsupportedVariant`/`Unknown`/loader rejection outcomes, tested | Keep fail-closed defaults as formats evolve |
+| Filesystem data leakage | Runtime reads host files | No runtime executes; loader takes caller-provided bytes only | Filesystem isolation + path mediation + default-deny |
 | Network abuse | Runtime makes connections | No runtime executes | Network default-deny + destination policy |
-| Resource exhaustion | Runtime consumes memory/CPU/processes | Detection bounded; no runtime executes | Memory/CPU/process quotas + monitoring |
-| Host crash by guest | Guest fault/syscall | No runtime executes | Process/memory isolation + crash containment |
+| Resource exhaustion | Runtime consumes memory/CPU/processes | Detection/loader parsing bounded; no runtime executes | Memory/CPU/process quotas + monitoring |
+| Host crash by guest | Guest fault/syscall | No runtime executes; no ring-3 handoff backend | Process/memory isolation + crash containment |
 | Runtime supply-chain / license issue | Bundling third-party runtime code | None bundled/linked; no third-party crates in `auralis-ur` | Audit + license compliance before integration |
 
 ## 5. Third-Party Runtime Security Considerations
@@ -211,13 +275,21 @@ Executed and passed (2026-12-23, see `docs/AUR_COMPATIBILITY_MATRIX.md`):
 - Registry tests prove all built-in runtimes are unavailable and no detected
   fixture can be planned for execution, including files whose kind is
   `Executable`.
+- 19 ELF64 loader integration tests passed (2026-12-23): malformed/truncated/
+  overflow/alignment/overlap/entry/architecture/type/dynamic/TLS/executable-
+  stack rejection; W+X and permissions contract; no file→executable map;
+  BSS/padding zeroing; bounded stack/args/env/auxv layout; duplicate stack
+  setup rejection; cleanup on mock map/zero/protect failures; real fixture
+  parse/validate/plan/mock-map/mock-handoff/release. No test entered user mode
+  or executed an ELF.
 
 Planned tests that are **not** implemented or claimed: fuzzing/corpus testing,
+real kernel-backed mapper/handoff failure tests, user-mode isolation tests,
 sandbox enforcement tests (filesystem/network/process/memory/CPU), permission
 prompt/revocation tests, crash-isolation tests, and cross-application isolation
-tests. They cannot pass or fail until execution infrastructure exists.
+tests. They cannot pass or fail until kernel execution infrastructure exists.
 
 ---
 
-*Security model version: 0.2 (implemented vs planned separation)*
+*Security model version: 0.3 (adds ELF64 loader hardening vs kernel blockers)*
 *Last updated: 2026-12-23*

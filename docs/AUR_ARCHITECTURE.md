@@ -357,6 +357,35 @@ and usable file/console services). Those primitives must be designed and
 implemented in the kernel and userspace separately; AUR does not add them to
 the kernel and no such work is claimed here.
 
+#### 4.1.1 Kernel prerequisite audit for ELF execution (2026-12-23)
+
+Repository inspection found that the kernel cannot host any part of the loader
+backend yet. No kernel files were modified for AUR.
+
+| Kernel capability | Audit status | Evidence |
+|-------------------|--------------|----------|
+| Bootable kernel / entry contract | **Missing** | Root manifest builds a `staticlib` only (`src/kernel.rs`); no bootloader/Multiboot2 header or bootable binary. `_start` discards console output and spin-loops. The `kernel/` submodules are not wired into the root crate and contain incomplete/non-compiling code. |
+| Active paging / page-table installation | **Missing** | `kernel/memory/lib.rs::map_page` computes indices and returns `Ok(())` without installing any PTE; page-table readers return stub/absent entries; `activate` leaves `write_cr3` commented out; `identity_map` only logs. |
+| Separate user address spaces | **Missing** | No per-process address-space creation, CR3 switching, or user/supervisor mapping setup. |
+| Physical page allocation | **Missing (stub)** | `BitmapAllocator` only advances a cursor and does not read/write a bitmap; `Vm::map` calls a nonexistent/incorrect `crate::kernel::core::map_page` and does not compile as wired. |
+| Executable and non-executable mappings | **Missing** | No working PTE flags or NX enforcement in active hardware page tables; loader's W^X contract is only enforced at the trait/mock level. |
+| User stack allocation | **Missing** | No kernel mapping or stack-growth/fault handling; the loader only produces a `StackPlan` for a mapper backend. |
+| User-mode / ring-3 entry | **Missing** | No GDT/TSS loading, privilege-level stack setup, or `iretq`/context transition; `kernel/arch/mod.rs` is comments only. |
+| Interrupts / IDT / exception handling | **Incomplete/unwired** | `kernel/interrupts/lib.rs` contains definitions and an `IsrRegistry` using `Box` without an allocator in `no_std`; no IDT loading; not wired into the root kernel. Root kernel has no IDT setup. |
+| Process creation / termination | **Missing** | `kernel/process/mod.rs` is comments only; no process structures, address-space ownership, entry state, or exit path. |
+| Scheduler / context switching | **Missing** | `kernel/scheduler/mod.rs` is comments only; no task switch, timer, or preemption. |
+| Syscall interface | **Missing** | `kernel/syscall/mod.rs` is comments only; no syscall MSR/entry stub or user/kernel copy or exit syscall. |
+| Filesystem / executable access | **Missing** | `kernel/filesystem/mod.rs` is comments only; loader takes caller-supplied bytes and cannot read a file. |
+| Entropy source for `AT_RANDOM` | **Missing** | No RNG/entropy service; loader intentionally omits `AT_RANDOM`. |
+| Console/serial I/O for boot verification | **Missing** | Root `ConsoleWriter` discards characters; no UART implementation. |
+
+The exact next milestone required before real ELF execution is listed in
+`docs/AUR_ROADMAP.md`: bring up a bootable kernel with active paging, user-mode
+entry, process/exit and syscall fundamentals, then implement real
+`MemoryMapper`/`ExecutionHandoff` backends and run a static fixture under QEMU.
+`linux-elf-native` must remain unavailable until that execution path and a
+sandbox/permission model are actually implemented and tested.
+
 ### 4.2 Runtime integration candidates
 
 Per-runtime investigations (license, dependencies, kernel interface needs,
@@ -380,10 +409,15 @@ metadata and container entry counts today.
   `unused manifest key: target.x86_64-unknown-none.crate-type`; it is unrelated
   to AUR and left untouched.
 - `auralis-ur` also compiles with `--no-default-features` for
-  `x86_64-unknown-none`, confirming its detection and registry core stay
-  `no_std` and allocation-free.
-- No bootable kernel binary or runtime syscall interface is claimed. Kernel
-  limitations documented in `ENGINEERING_REPORT.md` still apply.
+  `x86_64-unknown-none`, confirming its detection, registry, and ELF loader
+  foundation stay `no_std`; parsing/validation/planning use fixed arrays and no
+  allocator.
+- No bootable kernel binary or runtime syscall interface is claimed. The
+  kernel capability audit in §4.1.1 confirms missing actual paging, user-mode
+  entry, process/scheduler, syscall, storage, and interrupt bring-up. Because
+  of these gaps, no real `MemoryMapper` or `ExecutionHandoff` backend was
+  invented, and **no ELF binary has been executed**. Kernel limitations
+  documented in `ENGINEERING_REPORT.md` still apply.
 
 ## 6. Dependencies and Licensing
 
@@ -411,5 +445,5 @@ metadata and container entry counts today.
 
 ---
 
-*AUR architecture version: 0.2 (honest status rewrite)*
+*AUR architecture version: 0.3 (adds static ELF64 loader foundation)*
 *Last updated: 2026-12-23*
