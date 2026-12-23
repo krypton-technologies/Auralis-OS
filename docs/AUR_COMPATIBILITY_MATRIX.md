@@ -41,7 +41,7 @@ Recorded results:
 
 | Test binary | Passed | Failed | Ignored | Filtered | Time |
 |-------------|-------:|-------:|--------:|---------:|-----:|
-| Unit tests (`src/lib.rs`: 17 detect + 8 registry) | 25 | 0 | 0 | 0 | 0.28s |
+| Unit tests (`src/lib.rs`: 18 detect + 7 registry) | 25 | 0 | 0 | 0 | 0.28s |
 | `tests/detection_tests.rs` | 13 | 0 | 0 | 0 | 0.10s |
 | `tests/registry_tests.rs` | 6 | 0 | 0 | 0 | 0.04s |
 | Doc-tests | 0 | 0 | 0 | 0 | 0.00s |

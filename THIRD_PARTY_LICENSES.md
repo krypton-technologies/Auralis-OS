@@ -11,6 +11,7 @@
 ## Dependencies
 
 - **`log 0.4`**: Standard Rust logging crate. Used for userspace application logging.
+- **`auralis-ur` (AUR crate)**: No third-party crate dependencies; `auralis-ur/Cargo.lock` contains only the `auralis-ur` package itself. No third-party runtime (Wine, QEMU, Box64, FEX, ART, Darling) source or binaries are bundled. See `docs/AUR_THIRD_PARTY_AUDIT.md` for the runtime license audit.
 
 ## License Dual-Strategy
 
