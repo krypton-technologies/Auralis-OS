@@ -1,0 +1,15 @@
+PicoEFI
+=======
+
+PicoEFI is a minimal build environment for EFI applications written in C, with
+headers compatible with C and C++.
+
+It provides the EFI headers, and, for each supported architecture, the entry
+stub, self-relocator, and linker script needed to build an EFI application as a
+position-independent ELF executable that is then converted into a PE image.
+
+Supported architectures: x86-64, IA-32 (32-bit x86), AArch64, 32-bit Arm,
+64-bit RISC-V, 32-bit RISC-V, 64-bit LoongArch, and 32-bit LoongArch.
+
+For an example on how to use this, see:
+https://github.com/PicoEFI/picoefi-c-template

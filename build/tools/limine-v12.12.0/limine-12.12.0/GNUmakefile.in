@@ -1,0 +1,553 @@
+# GNU make before 3.81 takes this for an undefined variable.
+ifeq ($(or yes),)
+    $(error GNU make 3.81 or later is required)
+endif
+
+.SUFFIXES:
+.DELETE_ON_ERROR:
+
+# Keep cd from picking a same-named directory out of CDPATH.
+unexport CDPATH
+
+# Keep git from being pointed at another repository, as happens in hooks.
+unexport GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+
+override SOURCE_DATE_EPOCH := @SOURCE_DATE_EPOCH@
+export SOURCE_DATE_EPOCH
+
+override SOURCE_DATE_EPOCH_TOUCH := @SOURCE_DATE_EPOCH_TOUCH@
+
+override PACKAGE_TARNAME := @PACKAGE_TARNAME@
+override PACKAGE_VERSION := @PACKAGE_VERSION@
+override DIST_OUTPUT := $(PACKAGE_TARNAME)-$(PACKAGE_VERSION)
+
+override prefix := @prefix@
+override exec_prefix := @exec_prefix@
+
+override bindir := @bindir@
+override datarootdir := @datarootdir@
+override mandir := @mandir@
+override docdir := @docdir@
+
+override BUILDDIR := @BUILDDIR@
+override BINDIR := $(BUILDDIR)/bin
+
+override SRCDIR := @SRCDIR@
+
+override SPACE := $(subst ,, )
+override TAB := $(subst ,,	)
+override COMMA := ,
+
+override MKESCAPE = $(subst $(TAB),\$(TAB),$(subst $(SPACE),\ ,$(1)))
+override SHESCAPE = $(subst ','\'',$(1))
+override NASMESCAPE = $(subst ','"'$(COMMA) \"'\"$(COMMA) '"',$(1))
+
+override BUILD_BIOS := @BUILD_BIOS@
+override BUILD_UEFI_X86_64 := @BUILD_UEFI_X86_64@
+override BUILD_UEFI_IA32 := @BUILD_UEFI_IA32@
+override BUILD_UEFI_AARCH64 := @BUILD_UEFI_AARCH64@
+override BUILD_UEFI_RISCV64 := @BUILD_UEFI_RISCV64@
+override BUILD_UEFI_LOONGARCH64 := @BUILD_UEFI_LOONGARCH64@
+override BUILD_UEFI_CD := @BUILD_UEFI_CD@
+override BUILD_BIOS_PXE := @BUILD_BIOS_PXE@
+override BUILD_BIOS_CD := @BUILD_BIOS_CD@
+
+INSTALL := @INSTALL@
+INSTALL_PROGRAM := @INSTALL_PROGRAM@
+INSTALL_DATA := @INSTALL_DATA@
+STRIP := @STRIP@
+
+MKDIR_P := @MKDIR_P@
+export MKDIR_P
+GREP := @GREP@
+export GREP
+SED := @SED@
+export SED
+AWK := @AWK@
+export AWK
+PYTHON3 := @PYTHON3@
+
+CC := @CC@
+CC_FOR_BUILD := @CC_FOR_BUILD@
+CFLAGS_FOR_BUILD := @CFLAGS_FOR_BUILD@
+LDFLAGS_FOR_BUILD := @LDFLAGS_FOR_BUILD@
+
+CPPFLAGS := @CPPFLAGS@
+CFLAGS := @CFLAGS@
+LDFLAGS := @LDFLAGS@
+LIBS := @LIBS@
+
+CC_FOR_TARGET := @CC_FOR_TARGET@
+export CC_FOR_TARGET
+LD_FOR_TARGET := @LD_FOR_TARGET@
+export LD_FOR_TARGET
+OBJCOPY_FOR_TARGET := @OBJCOPY_FOR_TARGET@
+export OBJCOPY_FOR_TARGET
+OBJDUMP_FOR_TARGET := @OBJDUMP_FOR_TARGET@
+export OBJDUMP_FOR_TARGET
+READELF_FOR_TARGET := @READELF_FOR_TARGET@
+export READELF_FOR_TARGET
+NASM := @NASM@
+export NASM
+override CC_FOR_TARGET_IS_CLANG := @TCH_CC_FOR_TARGET_IS_CLANG@
+
+override WERROR_FLAG := @WERROR_FLAG@
+export WERROR_FLAG
+
+CFLAGS_FOR_TARGET := @CFLAGS_FOR_TARGET@
+export CFLAGS_FOR_TARGET
+CPPFLAGS_FOR_TARGET := @CPPFLAGS_FOR_TARGET@
+export CPPFLAGS_FOR_TARGET
+LDFLAGS_FOR_TARGET := @LDFLAGS_FOR_TARGET@
+export LDFLAGS_FOR_TARGET
+NASMFLAGS_FOR_TARGET := @NASMFLAGS_FOR_TARGET@
+export NASMFLAGS_FOR_TARGET
+
+# The port flags below were derived from checks bound to these, so changing
+# one takes a reconfigure rather than an override here.
+override CONFIGURED_CC_FOR_TARGET := @CC_FOR_TARGET@
+override CONFIGURED_LD_FOR_TARGET := @LD_FOR_TARGET@
+override CONFIGURED_CFLAGS_FOR_TARGET := @CFLAGS_FOR_TARGET@
+override CONFIGURED_LDFLAGS_FOR_TARGET := @LDFLAGS_FOR_TARGET@
+
+override define CHECK_CONFIGURED
+ifneq ($$($(1)),$$(CONFIGURED_$(1)))
+    $$(error $(1) differs from its configured value, re-run configure with the new value instead)
+endif
+endef
+$(foreach v,$(patsubst CONFIGURED_%,%,$(filter CONFIGURED_%,$(.VARIABLES))),$(eval $(call CHECK_CONFIGURED,$(v))))
+
+override BIOS_CFLAGS := @BIOS_CFLAGS@
+export BIOS_CFLAGS
+override BIOS_LDFLAGS := @BIOS_LDFLAGS@
+export BIOS_LDFLAGS
+override UEFI_IA32_CFLAGS := @UEFI_IA32_CFLAGS@
+export UEFI_IA32_CFLAGS
+override UEFI_IA32_LDFLAGS := @UEFI_IA32_LDFLAGS@
+export UEFI_IA32_LDFLAGS
+override UEFI_X86_64_CFLAGS := @UEFI_X86_64_CFLAGS@
+export UEFI_X86_64_CFLAGS
+override UEFI_X86_64_LDFLAGS := @UEFI_X86_64_LDFLAGS@
+export UEFI_X86_64_LDFLAGS
+override UEFI_AARCH64_CFLAGS := @UEFI_AARCH64_CFLAGS@
+export UEFI_AARCH64_CFLAGS
+override UEFI_AARCH64_LDFLAGS := @UEFI_AARCH64_LDFLAGS@
+export UEFI_AARCH64_LDFLAGS
+override UEFI_RISCV64_CFLAGS := @UEFI_RISCV64_CFLAGS@
+export UEFI_RISCV64_CFLAGS
+override UEFI_RISCV64_LDFLAGS := @UEFI_RISCV64_LDFLAGS@
+export UEFI_RISCV64_LDFLAGS
+override UEFI_LOONGARCH64_CFLAGS := @UEFI_LOONGARCH64_CFLAGS@
+export UEFI_LOONGARCH64_CFLAGS
+override UEFI_LOONGARCH64_LDFLAGS := @UEFI_LOONGARCH64_LDFLAGS@
+export UEFI_LOONGARCH64_LDFLAGS
+
+override STAGE1_FILES := $(shell find '$(call SHESCAPE,$(SRCDIR))/stage1' -type f -name '*.asm' | $(SED) 's/[[:blank:]]/\\&/g')
+
+.PHONY: all
+all: $(call MKESCAPE,$(BINDIR))/Makefile
+	$(MAKE) all1
+
+.PHONY: all1
+all1: $(BUILD_UEFI_X86_64) $(BUILD_UEFI_IA32) $(BUILD_UEFI_AARCH64) $(BUILD_UEFI_RISCV64) $(BUILD_UEFI_LOONGARCH64) $(BUILD_BIOS)
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/limine'
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin'
+
+$(call MKESCAPE,$(BINDIR))/limine-bios-hdd.h: $(call MKESCAPE,$(BINDIR))/limine-bios-hdd.bin $(call MKESCAPE,$(SRCDIR))/host/hgen.sh
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	cd '$(call SHESCAPE,$(BINDIR))' && '$(call SHESCAPE,$(SRCDIR))/host/hgen.sh' >limine-bios-hdd.h
+
+# The host utility and limlzpack depend on records of the variables they are
+# built with, named after them, which are compared here and remade when they
+# differ.
+override VARSFILES := $(addprefix host-build/,CC CFLAGS CPPFLAGS LDFLAGS LIBS) \
+    $(addprefix tools-build/,CC_FOR_BUILD CFLAGS_FOR_BUILD LDFLAGS_FOR_BUILD)
+override CHANGED_VARSFILES := $(foreach f,$(VARSFILES),$(shell printf '%s\n' '$(call SHESCAPE,$($(notdir $(f))))' | cmp -s - '$(call SHESCAPE,$(BUILDDIR))/$(f)' 2>/dev/null || echo $(f)))
+.PHONY: FORCE
+FORCE:
+$(addprefix $(call MKESCAPE,$(BUILDDIR))/,$(CHANGED_VARSFILES)): FORCE
+$(addprefix $(call MKESCAPE,$(BUILDDIR))/,$(VARSFILES)):
+	@$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
+	@printf '%s\n' '$(call SHESCAPE,$($(notdir $(subst $(BUILDDIR)/,,$@))))' >'$(call SHESCAPE,$@)'
+
+override LIMINE_NO_BIOS :=
+ifneq ($(BUILD_BIOS),limine-bios)
+override LIMINE_NO_BIOS := -DLIMINE_NO_BIOS
+endif
+
+$(call MKESCAPE,$(BINDIR))/limine: $(call MKESCAPE,$(BUILDDIR))/GNUmakefile $(call MKESCAPE,$(BINDIR))/Makefile $(call MKESCAPE,$(SRCDIR))/host/limine.c $(if $(filter $(BUILD_BIOS),limine-bios),$(call MKESCAPE,$(BINDIR))/limine-bios-hdd.h) $(addprefix $(call MKESCAPE,$(BUILDDIR))/host-build/,CC CFLAGS CPPFLAGS LDFLAGS LIBS)
+	$(SED) 's/%VERSION%/@PACKAGE_VERSION@/g;s/%COPYRIGHT%/@LIMINE_COPYRIGHT@/g' <'$(call SHESCAPE,$(SRCDIR))/host/limine.c' >'$(call SHESCAPE,$(BINDIR))/limine.c'
+	$(MAKE) -C '$(call SHESCAPE,$(BINDIR))' limine \
+		CC="$(CC)" \
+		CFLAGS="$(CFLAGS) -Wall -Wextra $(WERROR_FLAG)" \
+		CPPFLAGS='$(CPPFLAGS) $(LIMINE_NO_BIOS) -DLIMINE_DATADIR=\"$(call SHESCAPE,$(call MKESCAPE,$(datarootdir)))/limine\"' \
+		LDFLAGS="$(LDFLAGS)" \
+		LIBS="$(LIBS)"
+
+$(call MKESCAPE,$(BINDIR))/Makefile: $(call MKESCAPE,$(SRCDIR))/host/host.mk
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	cp '$(call SHESCAPE,$(SRCDIR))/host/host.mk' '$(call SHESCAPE,$(BINDIR))/Makefile'
+
+.PHONY: limine
+limine:
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/limine'
+
+.PHONY: clean
+clean: check-clean tools-clean limine-bios-clean limine-uefi-ia32-clean limine-uefi-x86-64-clean limine-uefi-aarch64-clean limine-uefi-riscv64-clean limine-uefi-loongarch64-clean
+	rm -rf '$(call SHESCAPE,$(BINDIR))' '$(call SHESCAPE,$(BUILDDIR))/host-build' '$(call SHESCAPE,$(BUILDDIR))/stage1.stamp'
+
+# The job count among make arguments, given as a quoted shell word: options
+# end at " -- ", and the first word of MAKEFLAGS may lack its dash.
+override JOBS_IN = $(shell printf ' %s\n' $(1) | $(SED) -n -e 's/ -- .*//' -e 's/^ *j/ -j/' -e 's/.* --jobs[= ]\{1,\}\([0-9][0-9]*\).*/\1/p' -e 's/.* -j *\([0-9][0-9]*\).*/\1/p')
+
+# The job count make was given. GNU make 4.2 and later keep it in MAKEFLAGS
+# however it was passed; older ones leave it on their command line, or in the
+# MAKEFLAGS of the environment they started with, which $(shell) still sees.
+override PARALLELISM = $(or $(call JOBS_IN,'$(call SHESCAPE,$(MAKEFLAGS))'),$(call JOBS_IN,"`ps -o args= -p $$PPID`"),$(call JOBS_IN,"$$MAKEFLAGS"),1)
+
+# The QEMU checks, running as many at a time as make has jobs, with Python
+# kept from caching bytecode beside their sources.
+# CHECKFLAGS passes options to checks/run-checks, such as "-p bios -t menu".
+.PHONY: check
+check: all edk2-ovmf-bins
+	PYTHONDONTWRITEBYTECODE=1 MAKE='$(call SHESCAPE,$(MAKE_COMMAND))' $(PYTHON3) '$(call SHESCAPE,$(SRCDIR))/checks/run-checks' --builddir '$(call SHESCAPE,$(BUILDDIR))' -j $(PARALLELISM) $(CHECKFLAGS)
+
+# The programs the checks boot, built for the ports the build enabled with the
+# toolchain that builds Limine. checks/run-checks makes them first.
+.PHONY: check-payloads
+check-payloads:
+	$(MAKE) -f '$(call SHESCAPE,$(SRCDIR))/checks/payloads/payloads.mk' \
+		SRCDIR='$(call SHESCAPE,$(SRCDIR))' \
+		OUT='$(call SHESCAPE,$(BUILDDIR))/checks-build' \
+		CC='$(call SHESCAPE,$(CC_FOR_TARGET))' \
+		LD='$(call SHESCAPE,$(LD_FOR_TARGET))' \
+		OBJCOPY='$(call SHESCAPE,$(OBJCOPY_FOR_TARGET))' \
+		READELF='$(call SHESCAPE,$(READELF_FOR_TARGET))' \
+		CC_IS_CLANG='$(CC_FOR_TARGET_IS_CLANG)' \
+		ENABLED_PORTS='$(strip $(if $(BUILD_BIOS),bios) $(if $(BUILD_UEFI_IA32),uefi-ia32) \
+			$(if $(BUILD_UEFI_X86_64),uefi-x86-64) $(if $(BUILD_UEFI_AARCH64),uefi-aarch64) \
+			$(if $(BUILD_UEFI_RISCV64),uefi-riscv64) $(if $(BUILD_UEFI_LOONGARCH64),uefi-loongarch64))'
+
+# The bytecode caches go too, which Python leaves beside the checks when their
+# code is run other than through checks/run-checks.
+.PHONY: check-clean
+check-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/checks-build' '$(call SHESCAPE,$(BUILDDIR))/checks-results'
+	find '$(call SHESCAPE,$(SRCDIR))/checks' -type d -name __pycache__ -prune -exec rm -rf {} +
+
+.INTERMEDIATE: edk2-ovmf-bins.tar.gz
+edk2-ovmf-bins.tar.gz:
+	curl -fL -o $@ https://github.com/osdev0/edk2-ovmf-stable-bins/releases/latest/download/edk2-ovmf-bins.tar.gz
+
+edk2-ovmf-bins: edk2-ovmf-bins.tar.gz
+	rm -rf edk2-ovmf-bins
+	gunzip < edk2-ovmf-bins.tar.gz | tar -xf -
+
+.PHONY: install
+install: all
+	$(INSTALL) -d '$(call SHESCAPE,$(DESTDIR)$(docdir))'
+	$(INSTALL_DATA) '$(call SHESCAPE,$(SRCDIR))/COPYING' '$(call SHESCAPE,$(DESTDIR)$(docdir))/'
+	$(INSTALL_DATA) '$(call SHESCAPE,$(SRCDIR))/3RDPARTY.md' '$(call SHESCAPE,$(DESTDIR)$(docdir))/'
+	$(INSTALL_DATA) '$(call SHESCAPE,$(SRCDIR))/CONFIG.md' '$(call SHESCAPE,$(DESTDIR)$(docdir))/'
+	$(INSTALL_DATA) '$(call SHESCAPE,$(SRCDIR))/FAQ.md' '$(call SHESCAPE,$(DESTDIR)$(docdir))/'
+	$(INSTALL_DATA) '$(call SHESCAPE,$(SRCDIR))/USAGE.md' '$(call SHESCAPE,$(DESTDIR)$(docdir))/'
+	$(INSTALL) -d '$(call SHESCAPE,$(DESTDIR)$(mandir))/man1'
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BUILDDIR))/man/man1/limine.1' '$(call SHESCAPE,$(DESTDIR)$(mandir))/man1/'
+	$(INSTALL) -d '$(call SHESCAPE,$(DESTDIR)$(datarootdir))'
+	$(INSTALL) -d '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine'
+ifeq ($(BUILD_BIOS),limine-bios)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/limine-bios.sys' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+ifneq ($(BUILD_BIOS_CD),no)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/limine-bios-cd.bin' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+ifneq ($(BUILD_UEFI_CD),no)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+ifneq ($(BUILD_BIOS_PXE),no)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/limine-bios-pxe.bin' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+ifeq ($(BUILD_UEFI_AARCH64),limine-uefi-aarch64)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/BOOTAA64.EFI' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+ifeq ($(BUILD_UEFI_RISCV64),limine-uefi-riscv64)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/BOOTRISCV64.EFI' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+ifeq ($(BUILD_UEFI_LOONGARCH64),limine-uefi-loongarch64)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/BOOTLOONGARCH64.EFI' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+ifeq ($(BUILD_UEFI_X86_64),limine-uefi-x86-64)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/BOOTX64.EFI' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+ifeq ($(BUILD_UEFI_IA32),limine-uefi-ia32)
+	$(INSTALL_DATA) '$(call SHESCAPE,$(BINDIR))/BOOTIA32.EFI' '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/'
+endif
+	$(INSTALL) -d '$(call SHESCAPE,$(DESTDIR)$(bindir))'
+	$(INSTALL_PROGRAM) '$(call SHESCAPE,$(BINDIR))/limine' '$(call SHESCAPE,$(DESTDIR)$(bindir))/'
+
+.PHONY: install-strip
+install-strip: install
+	$(STRIP) '$(call SHESCAPE,$(DESTDIR)$(bindir))/limine'
+
+.PHONY: uninstall
+uninstall:
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(docdir))/COPYING'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(docdir))/3RDPARTY.md'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(docdir))/CONFIG.md'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(docdir))/FAQ.md'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(docdir))/USAGE.md'
+	rmdir '$(call SHESCAPE,$(DESTDIR)$(docdir))' 2>/dev/null || :
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(mandir))/man1/limine.1'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(bindir))/limine'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/limine-bios.sys'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/limine-bios-cd.bin'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/limine-uefi-cd.bin'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/limine-bios-pxe.bin'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/BOOTAA64.EFI'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/BOOTRISCV64.EFI'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/BOOTLOONGARCH64.EFI'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/BOOTX64.EFI'
+	rm -f '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine/BOOTIA32.EFI'
+	rmdir '$(call SHESCAPE,$(DESTDIR)$(datarootdir))/limine' 2>/dev/null || :
+
+$(call MKESCAPE,$(BUILDDIR))/stage1.stamp: $(STAGE1_FILES) $(call MKESCAPE,$(BUILDDIR))/common-bios/stage2.bin.limlz
+	$(MKDIR_P) '$(call SHESCAPE,$(BUILDDIR))/decompressor-build'
+	cd '$(call SHESCAPE,$(SRCDIR))/stage1' && $(NASM) decompressor.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -o '$(call SHESCAPE,$(BUILDDIR))/decompressor-build/decompressor.bin'
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	cd '$(call SHESCAPE,$(SRCDIR))/stage1/hdd' && $(NASM) bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-hdd.bin'
+ifneq ($(BUILD_BIOS_CD),no)
+	cd '$(call SHESCAPE,$(SRCDIR))/stage1/cd'  && $(NASM) bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-cd.bin'
+endif
+ifneq ($(BUILD_BIOS_PXE),no)
+	cd '$(call SHESCAPE,$(SRCDIR))/stage1/pxe' && $(NASM) bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-pxe.bin'
+endif
+	cp '$(call SHESCAPE,$(BUILDDIR))/common-bios/limine-bios.sys' '$(call SHESCAPE,$(BINDIR))/'
+	touch '$(call SHESCAPE,$(BUILDDIR))/stage1.stamp'
+
+.PHONY: limine-bios
+limine-bios: common-bios
+	$(MAKE) '$(call SHESCAPE,$(BUILDDIR))/stage1.stamp'
+
+# make passes a SIGTERM on to the shell of the recipe, which then gets it
+# twice, and the second can cut its EXIT trap short, so the handler of the
+# signals removes the directory as well.
+$(call MKESCAPE,$(BINDIR))/limine-uefi-cd.bin: $(if $(BUILD_UEFI_IA32),$(call MKESCAPE,$(BUILDDIR))/common-uefi-ia32/BOOTIA32.EFI) $(if $(BUILD_UEFI_X86_64),$(call MKESCAPE,$(BUILDDIR))/common-uefi-x86-64/BOOTX64.EFI) $(if $(BUILD_UEFI_AARCH64),$(call MKESCAPE,$(BUILDDIR))/common-uefi-aarch64/BOOTAA64.EFI) $(if $(BUILD_UEFI_RISCV64),$(call MKESCAPE,$(BUILDDIR))/common-uefi-riscv64/BOOTRISCV64.EFI) $(if $(BUILD_UEFI_LOONGARCH64),$(call MKESCAPE,$(BUILDDIR))/common-uefi-loongarch64/BOOTLOONGARCH64.EFI)
+ifneq ($(BUILD_UEFI_CD),no)
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	rm -f '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin'
+	TZ=UTC0; export TZ; \
+	LIMINE_UEFI_CD_TMP=; \
+		trap 'rm -rf "$$LIMINE_UEFI_CD_TMP"' EXIT; \
+		trap 'rm -rf "$$LIMINE_UEFI_CD_TMP"; exit 1' HUP INT TERM; \
+		LIMINE_UEFI_CD_TMP="$$(mktemp -d)" || exit 1; \
+		$(MKDIR_P) "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT; \
+		cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-aarch64/BOOTAA64.EFI' "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT/ 2>/dev/null; \
+		cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-riscv64/BOOTRISCV64.EFI' "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT/ 2>/dev/null; \
+		cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-loongarch64/BOOTLOONGARCH64.EFI' "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT/ 2>/dev/null; \
+		cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-x86-64/BOOTX64.EFI' "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT/ 2>/dev/null; \
+		cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-ia32/BOOTIA32.EFI' "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT/ 2>/dev/null; \
+		find "$$LIMINE_UEFI_CD_TMP" -exec touch -t $(SOURCE_DATE_EPOCH_TOUCH) '{}' + && \
+		LIMINE_UEFI_CD_SIZE="$$(find "$$LIMINE_UEFI_CD_TMP" -type f -exec cat '{}' + | wc -c)" && \
+		LIMINE_UEFI_CD_SECTORS="$$(( (($$LIMINE_UEFI_CD_SIZE + 1048575) / 1048576 + 1) * 2048 ))" && \
+		dd if=/dev/zero of='$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin' bs=512 count="$$LIMINE_UEFI_CD_SECTORS" 2>/dev/null && \
+		mformat -i '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin' -T "$$LIMINE_UEFI_CD_SECTORS" -h 64 -s 32 -N 12345678 :: && \
+		mcopy -D o -s -m -i '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin' "$$LIMINE_UEFI_CD_TMP"/EFI ::
+endif
+
+.PHONY: limine-uefi-cd
+limine-uefi-cd:
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin'
+
+$(call MKESCAPE,$(BINDIR))/BOOTX64.EFI: $(call MKESCAPE,$(BUILDDIR))/common-uefi-x86-64/BOOTX64.EFI
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-x86-64/BOOTX64.EFI' '$(call SHESCAPE,$(BINDIR))/'
+
+.PHONY: limine-uefi-x86-64
+limine-uefi-x86-64:
+	$(MAKE) common-uefi-x86-64
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/BOOTX64.EFI'
+
+$(call MKESCAPE,$(BINDIR))/BOOTIA32.EFI: $(call MKESCAPE,$(BUILDDIR))/common-uefi-ia32/BOOTIA32.EFI
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-ia32/BOOTIA32.EFI' '$(call SHESCAPE,$(BINDIR))/'
+
+.PHONY: limine-uefi-ia32
+limine-uefi-ia32:
+	$(MAKE) common-uefi-ia32
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/BOOTIA32.EFI'
+
+$(call MKESCAPE,$(BINDIR))/BOOTAA64.EFI: $(call MKESCAPE,$(BUILDDIR))/common-uefi-aarch64/BOOTAA64.EFI
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-aarch64/BOOTAA64.EFI' '$(call SHESCAPE,$(BINDIR))/'
+
+.PHONY: limine-uefi-aarch64
+limine-uefi-aarch64:
+	$(MAKE) common-uefi-aarch64
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/BOOTAA64.EFI'
+
+$(call MKESCAPE,$(BINDIR))/BOOTRISCV64.EFI: $(call MKESCAPE,$(BUILDDIR))/common-uefi-riscv64/BOOTRISCV64.EFI
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-riscv64/BOOTRISCV64.EFI' '$(call SHESCAPE,$(BINDIR))/'
+
+.PHONY: limine-uefi-riscv64
+limine-uefi-riscv64:
+	$(MAKE) common-uefi-riscv64
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/BOOTRISCV64.EFI'
+
+$(call MKESCAPE,$(BINDIR))/BOOTLOONGARCH64.EFI: $(call MKESCAPE,$(BUILDDIR))/common-uefi-loongarch64/BOOTLOONGARCH64.EFI
+	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
+	cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-loongarch64/BOOTLOONGARCH64.EFI' '$(call SHESCAPE,$(BINDIR))/'
+
+.PHONY: limine-uefi-loongarch64
+limine-uefi-loongarch64:
+	$(MAKE) common-uefi-loongarch64
+	$(MAKE) '$(call SHESCAPE,$(BINDIR))/BOOTLOONGARCH64.EFI'
+
+.PHONY: limine-bios-clean
+limine-bios-clean: common-bios-clean decompressor-clean
+
+.PHONY: limine-uefi-x86-64-clean
+limine-uefi-x86-64-clean: common-uefi-x86-64-clean
+
+.PHONY: limine-uefi-ia32-clean
+limine-uefi-ia32-clean: common-uefi-ia32-clean
+
+.PHONY: limine-uefi-aarch64-clean
+limine-uefi-aarch64-clean: common-uefi-aarch64-clean
+
+.PHONY: limine-uefi-riscv64-clean
+limine-uefi-riscv64-clean: common-uefi-riscv64-clean
+
+.PHONY: limine-uefi-loongarch64-clean
+limine-uefi-loongarch64-clean: common-uefi-loongarch64-clean
+
+.PHONY: dist
+dist:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)"
+	$(MKDIR_P) '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)"
+	cp -R '$(call SHESCAPE,$(SRCDIR))'/.git '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)"/
+	cd '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)" && git checkout .
+	cd '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)" && ./bootstrap
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/flanterm/.git"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/flanterm/.gitignore"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/flanterm/.github"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/autoconf-toolchain-helper/.git"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/freestanding-c-hdrs/.git"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/limine-protocol/.git"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/picoefi/.git"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/freestanding-lgrt"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/libfdt/.git"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/stbi-hardened"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/pdgzip"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/.git"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/.gitignore"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/.github"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/README.md"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/CONTRIBUTING.md"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/AGENTS.md"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/autom4te.cache"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/test"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/test.mk"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/logo.png"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/screenshot.png"
+	echo "$(PACKAGE_VERSION)" > '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/version"
+	cd '$(call SHESCAPE,$(BUILDDIR))' && find "$(DIST_OUTPUT)" -type f -perm -100 -exec chmod 755 '{}' +
+	cd '$(call SHESCAPE,$(BUILDDIR))' && find "$(DIST_OUTPUT)" -type f ! -perm -100 -exec chmod 644 '{}' +
+	cd '$(call SHESCAPE,$(BUILDDIR))' && TZ=UTC0 find "$(DIST_OUTPUT)" -exec touch -t $(SOURCE_DATE_EPOCH_TOUCH) '{}' +
+	cd '$(call SHESCAPE,$(BUILDDIR))' && tar -cf "$(DIST_OUTPUT).tar" $$(find "$(DIST_OUTPUT)" ! -type d | LC_ALL=C sort)
+	cd '$(call SHESCAPE,$(BUILDDIR))' && gzip -n < "$(DIST_OUTPUT).tar" > "$(DIST_OUTPUT).tar.gz"
+	cd '$(call SHESCAPE,$(BUILDDIR))' && ( bzip2 < "$(DIST_OUTPUT).tar" > "$(DIST_OUTPUT).tar.bz2" || rm -f "$(DIST_OUTPUT).tar.bz2" )
+	cd '$(call SHESCAPE,$(BUILDDIR))' && ( xz < "$(DIST_OUTPUT).tar" > "$(DIST_OUTPUT).tar.xz" || rm -f "$(DIST_OUTPUT).tar.xz" )
+	cd '$(call SHESCAPE,$(BUILDDIR))' && rm "$(DIST_OUTPUT).tar"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)"
+
+# Out of tree, configure makes man/man1 for limine.1, while in tree it holds
+# the source of the page too, and stays.
+.PHONY: distclean
+distclean: clean
+	rm -rf .cache compile_commands.json edk2-ovmf-bins edk2-ovmf-bins.tar.gz config.log config.status GNUmakefile config.h man/man1/limine.1
+	rmdir -p man/man1 2>/dev/null || :
+
+# Out of tree, make dist leaves its archives in the build directory.
+.PHONY: maintainer-clean
+maintainer-clean: distclean
+	cd '$(call SHESCAPE,$(SRCDIR))' && rm -rf flanterm stbi-hardened common/lib/stb_image.h pdgzip common/compress/pdgzip.c common/compress/pdgzip.h libfdt autoconf-toolchain-helper freestanding-c-hdrs freestanding-lgrt common/freestanding-lgrt.s2.c limine-protocol picoefi configure timestamps build-aux *'~' autom4te.cache aclocal.m4 *.tar*
+	rm -f *.tar*
+
+.PHONY: common-uefi-x86-64
+common-uefi-x86-64:
+	$(MAKE) -C '$(call SHESCAPE,$(SRCDIR))/common' -f common.mk \
+		TARGET=uefi-x86-64 \
+		BUILDDIR='$(call SHESCAPE,$(BUILDDIR))/common-uefi-x86-64'
+
+.PHONY: common-uefi-x86-64-clean
+common-uefi-x86-64-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/common-uefi-x86-64'
+
+.PHONY: common-uefi-aarch64
+common-uefi-aarch64:
+	$(MAKE) -C '$(call SHESCAPE,$(SRCDIR))/common' -f common.mk \
+		TARGET=uefi-aarch64 \
+		BUILDDIR='$(call SHESCAPE,$(BUILDDIR))/common-uefi-aarch64'
+
+.PHONY: common-uefi-aarch64-clean
+common-uefi-aarch64-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/common-uefi-aarch64'
+
+.PHONY: common-uefi-riscv64
+common-uefi-riscv64:
+	$(MAKE) -C '$(call SHESCAPE,$(SRCDIR))/common' -f common.mk \
+		TARGET=uefi-riscv64 \
+		BUILDDIR='$(call SHESCAPE,$(BUILDDIR))/common-uefi-riscv64'
+
+.PHONY: common-uefi-riscv64-clean
+common-uefi-riscv64-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/common-uefi-riscv64'
+
+.PHONY: common-uefi-loongarch64
+common-uefi-loongarch64:
+	$(MAKE) -C '$(call SHESCAPE,$(SRCDIR))/common' -f common.mk \
+		TARGET=uefi-loongarch64 \
+		BUILDDIR='$(call SHESCAPE,$(BUILDDIR))/common-uefi-loongarch64'
+
+.PHONY: common-uefi-loongarch64-clean
+common-uefi-loongarch64-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/common-uefi-loongarch64'
+
+.PHONY: common-uefi-ia32
+common-uefi-ia32:
+	$(MAKE) -C '$(call SHESCAPE,$(SRCDIR))/common' -f common.mk \
+		TARGET=uefi-ia32 \
+		BUILDDIR='$(call SHESCAPE,$(BUILDDIR))/common-uefi-ia32'
+
+.PHONY: common-uefi-ia32-clean
+common-uefi-ia32-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/common-uefi-ia32'
+
+.PHONY: common-bios
+common-bios: $(call MKESCAPE,$(BUILDDIR))/tools-build/limlzpack
+	$(MAKE) -C '$(call SHESCAPE,$(SRCDIR))/common' -f common.mk \
+		TARGET=bios \
+		BUILDDIR='$(call SHESCAPE,$(BUILDDIR))/common-bios' \
+		LIMLZPACK='$(call SHESCAPE,$(BUILDDIR))/tools-build/limlzpack'
+
+.PHONY: common-bios-clean
+common-bios-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/common-bios'
+
+$(call MKESCAPE,$(BUILDDIR))/tools-build/limlzpack: $(call MKESCAPE,$(SRCDIR))/tools/limlzpack.c \
+    $(addprefix $(call MKESCAPE,$(BUILDDIR))/tools-build/, \
+    CC_FOR_BUILD CFLAGS_FOR_BUILD LDFLAGS_FOR_BUILD)
+	$(MKDIR_P) '$(call SHESCAPE,$(BUILDDIR))/tools-build'
+	$(CC_FOR_BUILD) $(CFLAGS_FOR_BUILD) -std=c99 -Wall -Wextra $(WERROR_FLAG) $(LDFLAGS_FOR_BUILD) \
+		'$(call SHESCAPE,$<)' -o '$(call SHESCAPE,$@)'
+
+.PHONY: decompressor-clean
+decompressor-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/decompressor-build'
+
+.PHONY: tools-clean
+tools-clean:
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))/tools-build'
+
+-include $(call MKESCAPE,$(SRCDIR))/test.mk
