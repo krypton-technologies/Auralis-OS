@@ -9,25 +9,19 @@ use core::fmt::Write;
 // ============================================================================
 
 /// Limine common magic (first two 64-bit words of every request/response)
-use auralis_memory::LIMINE_COMMON_MAGIC_0;
-const LIMINE_COMMON_MAGIC_0: u64 = auralis_memory::LIMINE_COMMON_MAGIC_0;
-
-const LIMINE_COMMON_MAGIC_1: u64 = 0x0a82e883a194f07b;
+pub const LIMINE_COMMON_MAGIC_0: u64 = auralis_memory::LIMINE_COMMON_MAGIC_0;
+/// Limine common magic (second word)
+pub const LIMINE_COMMON_MAGIC_1: u64 = 0x0a82e883a194f07b;
 
 // Base revision tag: 3 x 64-bit values on 8-byte aligned boundary.
-// Requested base revision 6 (latest as of Limine v12.12.0).
-// The bootloader will set the 3rd component to 0 if it supports revision 6.
-use auralis_memory::LIMINE_BASE_REVISION;
-const LIMINE_BASE_REVISION: [u64; 3] = auralis_memory::LIMINE_BASE_REVISION;
+/// Requested base revision 6 (latest as of Limine v12.12.0)
+pub const LIMINE_BASE_REVISION: [u64; 3] = auralis_memory::LIMINE_BASE_REVISION;
 
 // Request delimiters: bootloader only processes requests between these markers.
-// Start marker: 4 x 64-bit values on 8-byte aligned boundary.
-use auralis_memory::LIMINE_REQUESTS_START_MARKER;
-const LIMINE_REQUESTS_START_MARKER: [u64; 4] = auralis_memory::LIMINE_REQUESTS_START_MARKER;
-
-// End marker: 2 x 64-bit values on 8-byte aligned boundary.
-use auralis_memory::LIMINE_REQUESTS_END_MARKER;
-const LIMINE_REQUESTS_END_MARKER: [u64; 2] = auralis_memory::LIMINE_REQUESTS_END_MARKER;
+/// Start marker: 4 x 64-bit values on 8-byte aligned boundary
+pub const LIMINE_REQUESTS_START_MARKER: [u64; 4] = auralis_memory::LIMINE_REQUESTS_START_MARKER;
+/// End marker: 2 x 64-bit values on 8-byte aligned boundary
+pub const LIMINE_REQUESTS_END_MARKER: [u64; 2] = auralis_memory::LIMINE_REQUESTS_END_MARKER;
 
 // ============================================================================
 // Physical memory map types (re-exported from auralis-memory)
