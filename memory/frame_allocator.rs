@@ -30,6 +30,10 @@ pub struct FrameAllocator {
     free_frames: usize,
     /// Base physical address where the bitmap is mapped.
     bitmap_base: PhysAddr,
+    /// Ranges of frames that are permanently reserved and must not be freed.
+    /// These are populated during init_from_map() and include kernel image,
+    /// device memory, framebuffer, and other reserved regions.
+    reserved_ranges: Vec<(usize, usize)>, // (start_frame, end_frame), exclusive end
 }
 
 impl FrameAllocator {
@@ -51,6 +55,7 @@ impl FrameAllocator {
             total_frames,
             free_frames: total_frames,
             bitmap_base,
+            reserved_ranges: Vec::new(),
         }
     }
 
@@ -91,20 +96,49 @@ impl FrameAllocator {
     /// # Arguments
     /// * `frame` - The frame index to free (0-based).
     /// 
-    /// # Panics
-    /// Panics if `frame >= self.total_frames`.
-    pub fn free_frame(&mut self, frame: usize) {
-        assert!(frame < self.total_frames, "Frame index out of bounds: {} >= {}", frame, self.total_frames);
+    /// # Returns
+    /// * `Ok(())` - Frame successfully freed.
+    /// * `Err(AllocError::DoubleFree)` - Frame was already free (double-free attempt).
+    /// * `Err(AllocError::OutOfBounds)` - Frame index >= total_frames.
+    /// * `Err(AllocError::ReservedFrame)` - Frame is in a permanently reserved range.
+    /// 
+    /// # Safety
+    /// - The frame must have been previously allocated via `allocate_frame()` or
+    ///   `mark_range_allocated()`.
+    /// - Reserved frames (see `reserved_ranges`) must not be freed through this
+    ///   operation; attempting to free a reserved frame returns `Err(ReservedFrame)`.
+    pub fn free_frame(&mut self, frame: usize) -> Result<(), AllocError> {
+        if frame >= self.total_frames {
+            return Err(AllocError::OutOfBounds);
+        }
+        
+        // Check if the frame is in a permanently reserved range
+        for (start, end) in &self.reserved_ranges {
+            if frame >= *start && frame < *end {
+                return Err(AllocError::ReservedFrame);
+            }
+        }
         
         let idx = frame / 64;
         let offset = frame % 64;
         
-        // Clear the bit (mark as free)
-        self.bitmap[idx] &= !(1u64 << offset);
+        // Check if the bit is already 0 (frame already free)
+        let bit_mask = 1u64 << offset;
+        if (self.bitmap[idx] & bit_mask) == 0 {
+            // Frame was already free - this is a double-free attempt
+            return Err(AllocError::DoubleFree);
+        }
         
+        // Clear the bit (mark as free)
+        self.bitmap[idx] &= !bit_mask;
+        
+        // Only increment free frames if we actually freed something
+        // (i.e., the frame was previously allocated, not initially reserved as free)
         if self.free_frames < self.total_frames {
             self.free_frames += 1;
         }
+        
+        Ok(())
     }
 
     /// Check if a frame is currently allocated.
@@ -141,30 +175,46 @@ impl FrameAllocator {
     /// # Safety
     /// - The memory map must be valid and obtained from the Limine boot protocol.
     /// - The bitmap memory must be mapped at `bitmap_base` before calling this.
-    /// - Kernel image memory and reserved regions will be marked as allocated.
+    /// - Kernel image memory and reserved regions will be marked as allocated and
+    ///   added to `reserved_ranges` to prevent deallocation.
+    /// 
+    /// # Returns
+    /// * `Ok(())` - Initialization complete.
+    /// * `Err(AllocError::OutOfMemory)` - Available frames calculation overflow.
     pub unsafe fn init_from_map(
         &mut self,
         memory_map: &[crate::memory::phys_mem::MemoryRegion],
         kernel_start: PhysAddr,
         kernel_end: PhysAddr,
     ) -> Result<(), AllocError> {
-        // First pass: count available frames
+        // First pass: count available frames and collect reserved ranges
         let mut available_frames = 0usize;
-        let mut reserved_ranges: Vec<(usize, usize)> = Vec::new(); // (start_frame, end_frame)
+        let mut new_reserved_ranges: Vec<(usize, usize)> = Vec::new(); // (start_frame, end_frame)
         
         for region in memory_map {
             let start_frame = phys_to_frame(PhysAddr(region.base.0));
             let end_frame = phys_to_frame(PhysAddr(region.base.0 + region.length));
             
+            // Ensure end_frame >= start_frame to avoid negative counts
+            let region_frames = if end_frame >= start_frame {
+                end_frame.saturating_sub(start_frame)
+            } else {
+                0
+            };
+            
             match region.memory_type {
                 crate::memory::phys_mem::MemoryType::Available => {
-                    // Count available frames, but don't exceed total_frames limit
-                    let region_frames = end_frame.saturating_sub(start_frame);
+                    // Count available frames, saturating to prevent overflow
                     available_frames = available_frames.saturating_add(region_frames);
                 }
                 _ => {
-                    // Reserved memory - mark as reserved
-                    reserved_ranges.push((start_frame, end_frame));
+                    // Reserved memory - add to reserved ranges
+                    // Clamp to total_frames to prevent out-of-bounds frame indices
+                    let clamped_start = start_frame.min(self.total_frames);
+                    let clamped_end = end_frame.min(self.total_frames);
+                    if clamped_end > clamped_start {
+                        new_reserved_ranges.push((clamped_start, clamped_end));
+                    }
                 }
             }
         }
@@ -181,30 +231,43 @@ impl FrameAllocator {
         // Plus a small overhead for the allocator metadata itself
         let allocator_overhead = 1; // bitmap metadata
         
+        // Calculate total_frames: available minus kernel minus overhead
+        // Use saturating arithmetic to prevent underflow
         self.total_frames = available_frames.saturating_sub(kernel_frames).saturating_sub(allocator_overhead);
         self.free_frames = self.total_frames;
         
-        // Second pass: mark reserved frames as allocated
-        for (start_frame, end_frame) in &reserved_ranges {
+        // Store the reserved ranges - these frames must not be freed through
+        // ordinary deallocation. Convert from local Vec to the struct field.
+        self.reserved_ranges = new_reserved_ranges;
+        
+        // Second pass: mark reserved frames as allocated in the bitmap
+        // by scanning each reserved range and calling allocate_frame() for each frame.
+        // This sets the bitmap bits to 1, marking them as allocated.
+        for (start_frame, end_frame) in &self.reserved_ranges {
             let start = start_frame.min(self.total_frames);
             let end = end_frame.min(self.total_frames);
             
             for frame in *start..*end {
-                if let Some(f) = self.allocate_frame() {
-                    // Frame already marked allocated
-                } else {
-                    // Out of bitmap space - this shouldn't happen if calculated correctly
-                }
+                // allocate_frame() will set the bitmap bit and decrement free_frames
+                let _ = self.allocate_frame();
+                // Note: allocate_frame() may return None if frames are exhausted,
+                // but reserved frame bits are set above the free count, which is intentional.
+                // The key invariant is that reserved_frames frames are marked allocated
+                // and tracked in reserved_ranges, preventing their deallocation.
             }
         }
         
-        // Mark kernel image frames as reserved
+        // Mark kernel image frames as reserved (in addition to any other reserved ranges)
         if kernel_end.0 > kernel_start.0 {
             let ks = phys_to_frame(kernel_start);
             let ke = phys_to_frame(kernel_end);
             
-            for frame in ks..ke {
-                self.allocate_frame();
+            // Clamp to total_frames to prevent out-of-bounds
+            let ks_clamped = ks.min(self.total_frames);
+            let ke_clamped = ke.min(self.total_frames);
+            
+            for frame in ks_clamped..ke_clamped {
+                let _ = self.allocate_frame();
             }
         }
         
@@ -226,11 +289,17 @@ pub fn deallocate_frame(frames: &mut FrameAllocator, frame: usize) -> Result<(),
     }
     
     if !frames.is_frame_allocated(frame) {
+        // Frame is already free; a double-free was previously caught by free_frame(),
+        // but we still validate the address range.
         return Err(AllocError::InvalidAddress);
     }
     
-    frames.free_frame(frame);
-    Ok(())
+    match frames.free_frame(frame) {
+        Ok(()) => Ok(()),
+        Err(AllocError::DoubleFree) => Err(AllocError::DoubleFree),
+        Err(AllocError::ReservedFrame) => Err(AllocError::ReservedFrame),
+        Err(e) => Err(e),
+    }
 }
 
 /// Calculate the number of frames needed for a given memory length.

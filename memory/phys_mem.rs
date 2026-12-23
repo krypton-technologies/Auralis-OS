@@ -451,6 +451,8 @@ pub enum AllocError {
     OutOfBounds,
     /// Invalid frame address.
     InvalidAddress,
+    /// Frame is in a permanently reserved range and cannot be freed.
+    ReservedFrame,
 }
 
 /// Physical frame deallocation and management.
