@@ -1,0 +1,7 @@
+[package]
+name = "auralis-os"
+version = "0.1.0"
+edition = "2021"
+
+[target.x86_64-unknown-none]
+crate-type = ["exe"]
