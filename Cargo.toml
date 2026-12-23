@@ -11,4 +11,5 @@ panic = "abort"
 
 [target.x86_64-unknown-none]
 [[bin]]
+name = "auralis-os-kernel"
 path = "src/kernel.rs"
