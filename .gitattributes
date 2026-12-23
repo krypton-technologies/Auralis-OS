@@ -1,0 +1,2 @@
+# Test fixtures are binary/byte-exact inputs; never apply EOL conversion.
+auralis-ur/tests/fixtures/** -text

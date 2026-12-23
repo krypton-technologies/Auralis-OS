@@ -1,0 +1,15 @@
+[package]
+name = "auralis-ur"
+version = "0.1.0"
+edition = "2021"
+description = "Auralis Universal Runtime — content-based format detection and runtime registry foundation"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = []
+
+[workspace]

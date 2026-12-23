@@ -3,12 +3,10 @@ name = "auralis-os"
 version = "0.1.0"
 edition = "2021"
 
-[[bin]]
-name = "auralis-os"
-path = "src/main.rs"
-
-[dependencies]
-log = "0.4"
-
 [profile.dev]
 panic = "abort"
+
+[target.x86_64-unknown-none]
+[[bin]]
+name = "auralis-os-kernel"
+path = "src/kernel.rs"
