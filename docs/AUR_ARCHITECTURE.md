@@ -1,7 +1,7 @@
 # Auralis Universal Runtime (AUR) — Architecture
 
 **Status date:** 2026-12-23
-**Branch:** `feature/aur-universal-runtime`
+**Branch:** `feature/aur-elf-loader` (built on `feature/aur-universal-runtime`)
 **Code location:** `auralis-ur/` (Rust crate `auralis-ur`)
 
 AUR is the userspace application-compatibility subsystem for Auralis OS. Its
@@ -9,6 +9,13 @@ purpose is to identify foreign application/package formats accurately, report
 runtime capability honestly, and eventually host modular, sandboxed execution
 backends. This document separates what is **implemented and tested today** from
 what is **planned design**, so the repository never overstates capability.
+
+Current cycle status: in addition to detection and the runtime registry, the
+crate now contains a **static x86_64 ELF64 loader foundation** (`src/elf/`):
+bounded parsing, structural/security validation, load-plan generation, a
+`MemoryMapper` mapping boundary with failure cleanup, initial stack layout, and
+an `ExecutionHandoff` boundary. It has **no real kernel backend**, maps only
+through caller/test-supplied mappers, and **does not execute any ELF binary**.
 
 ## 1. Design Principles
 
@@ -49,22 +56,29 @@ what is **planned design**, so the repository never overstates capability.
 |  - DetectionOutcome                - 7 candidates, all Unavailable |
 |  - metadata extraction             - plan_execution -> error today |
 |                                                                    |
+|  ELF64 Loader Foundation (`elf/`, no_std)                          |
+|  - parse/validate/plan static x86_64 ET_EXEC                       |
+|  - MemoryMapper + stack layout + ExecutionHandoff (interfaces)     |
+|                                                                    |
 |  File wrapper (`file.rs`, `std` feature only)                      |
 +--------------------------------+----------------------------------+
                                  | future execution plans
 +--------------------------------v----------------------------------+
-| Execution Infrastructure (NOT IMPLEMENTED)                         |
-| sandbox broker, per-app permissions, process/memory/CPU limits   |
+| Execution Infrastructure (REAL BACKEND NOT IMPLEMENTED)            |
+| kernel-backed MemoryMapper/ExecutionHandoff, sandbox broker,      |
+| per-app permissions, process/memory/CPU limits                    |
 +--------------------------------+----------------------------------+
                                  | future kernel primitives
 +--------------------------------v----------------------------------+
 | Auralis OS kernel (UNCHANGED, `no_std`, staticlib)                 |
+| no active paging, user-mode entry, process, or syscall service    |
 +-------------------------------------------------------------------+
 ```
 
-The only layers with code today are **AUR Core** (detection + registry) and a
-small `std`-only file-reading wrapper. The execution layer, permission
-enforcement, and desktop UI are designs only.
+The layers with code today are **AUR Core** (detection + registry + static
+ELF64 loader foundation) and a small `std`-only file-reading wrapper. The
+kernel-backed loader backend, sandbox broker/permission enforcement, process
+runtime, and desktop UI are designs or interfaces only.
 
 ## 3. Implemented AUR Core (`auralis-ur`)
 
@@ -75,8 +89,15 @@ enforcement, and desktop UI are designs only.
 | `auralis-ur/src/lib.rs` | Public re-exports; `#![cfg_attr(not(test), no_std)]`; default `std` feature gates only `file` | yes |
 | `auralis-ur/src/detect.rs` | Content detection, structural validation, metadata extraction | yes (`core` only) |
 | `auralis-ur/src/registry.rs` | Fixed-capacity runtime registry and execution planning | yes (`core` only) |
+| `auralis-ur/src/elf/mod.rs` | ELF loader facade (`Elf64Loader`, `PreparedProcess`), error type, limits/constants | yes (`core` only) |
+| `auralis-ur/src/elf/parse.rs` | Bounded ELF64 header/program-header parsing, no allocation | yes (`core` only) |
+| `auralis-ur/src/elf/validate.rs` | Supported-subset and security validation of parsed ELF64 | yes (`core` only) |
+| `auralis-ur/src/elf/plan.rs` | `LoaderConfig`, `LoadPlan`/`LoadSegment`/`StackPlan`, checked mapping pipeline | yes (`core` only) |
+| `auralis-ur/src/elf/memory.rs` | `Permissions`, `MemoryMapper` trait, `MappedElf` metadata/cleanup | yes (`core` only) |
+| `auralis-ur/src/elf/handoff.rs` | Initial stack layout (`setup_initial_stack`), `EntryState`, `ExecutionHandoff` | yes (`core` only) |
 | `auralis-ur/src/file.rs` | `detect_file(path)` convenience wrapper with size/type checks | no (`std` feature) |
-| `auralis-ur/tests/` | Integration tests + generated fixtures + fixture provenance | tests use `std` |
+| `auralis-ur/tests/elf_loader_tests.rs` | 19 integration tests with mock `MemoryMapper`/`ExecutionHandoff`, synthetic ELFs and real fixture | tests use `std` |
+| `auralis-ur/tests/` | Detection/registry integration tests + generated fixtures + fixture provenance | tests use `std` |
 | `auralis-ur/tools/` | PowerShell fixture generators and minimal Rust fixture sources | host tooling |
 
 The crate has **zero third-party crate dependencies** (`auralis-ur/Cargo.lock`
@@ -119,6 +140,38 @@ pub fn RuntimeRegistry::available_for(
 pub fn RuntimeRegistry::plan_execution(
     &self, detection: &DetectionResult,
 ) -> Result<ExecutionPlan, ExecutionError>;
+
+// Static x86_64 ELF64 loader foundation (no kernel backend; executes nothing)
+pub fn parse_elf64(bytes: &[u8]) -> Result<ParsedElf<'_>, ElfError>;
+pub fn validate_elf64<'a>(parsed: &ParsedElf<'a>) -> Result<ValidatedElf<'a>, ElfError>;
+pub fn plan_elf64(bytes: &[u8], config: &LoaderConfig) -> Result<LoadPlan, ElfError>;
+pub fn build_load_plan(validated: &ValidatedElf<'_>, config: &LoaderConfig)
+    -> Result<LoadPlan, ElfError>;
+impl LoadPlan {
+    pub fn map<E>(&self, bytes: &[u8], mapper: &mut impl MemoryMapper<Error = E>)
+        -> Result<MappedElf, LoadError<E>>;
+}
+pub fn setup_initial_stack<E>(
+    mapped: &mut MappedElf, mapper: &mut impl MemoryMapper<Error = E>,
+    args: &[&str], env: &[&str],
+) -> Result<EntryState, LoadError<E>>;
+impl Elf64Loader {
+    pub fn plan(bytes: &[u8], config: &LoaderConfig) -> Result<LoadPlan, ElfError>;
+    pub fn load<E>(bytes: &[u8], config: &LoaderConfig, args: &[&str], env: &[&str],
+        mapper: &mut impl MemoryMapper<Error = E>) -> Result<PreparedProcess, LoadError<E>>;
+}
+pub trait MemoryMapper {
+    type Error;
+    fn map(&mut self, vaddr: u64, len: u64, permissions: Permissions) -> Result<(), Self::Error>;
+    fn unmap(&mut self, vaddr: u64, len: u64) -> Result<(), Self::Error>;
+    fn write(&mut self, vaddr: u64, data: &[u8]) -> Result<(), Self::Error>;
+    fn zero(&mut self, vaddr: u64, len: u64) -> Result<(), Self::Error>;
+    fn protect(&mut self, vaddr: u64, len: u64, permissions: Permissions) -> Result<(), Self::Error>;
+}
+pub trait ExecutionHandoff {
+    type Error;
+    fn enter(&mut self, state: &EntryState) -> Result<(), Self::Error>;
+}
 ```
 
 `DetectionOutcome` keeps the three outcomes distinct:
@@ -202,13 +255,93 @@ Honesty rules encoded in code:
   non-x86_64/ARM64 hosts) are documented in `docs/AUR_THIRD_PARTY_AUDIT.md` and
   must be enforced by that future probe (`HostUnsupported`).
 
+### 3.5 ELF64 loader foundation (implemented and tested)
+
+The `elf` module implements the safe userspace half of static native Linux
+ELF64 loading. It is `no_std`, allocation-free during parsing/validation/
+planning, and consists of separate layers:
+
+1. **Parse** (`elf/parse.rs`): reads ELF64 identification, header, and bounded
+   program-header table with `get(..)` and checked arithmetic. It caps program
+   headers at 128 and rejects truncated input, invalid magic/class/data/version,
+   invalid table offsets/entry sizes, and extended numbering (`PN_XNUM`).
+2. **Validate** (`elf/validate.rs`): accepts only little-endian ELF64
+   `ET_EXEC`, `EM_X86_64`, OS/ABI System V (0) or GNU/Linux (3). If a section
+   header table is declared, its metadata must be structurally valid
+   (`SHN_XINDEX`/extended numbering rejected). Non-load metadata segments must
+   have in-bounds file ranges. Rejected loadable image cases include:
+   no program headers or no `PT_LOAD`; more than 32 `PT_LOAD` segments;
+   zero/unknown `p_flags`; writable+executable segments; `p_memsz == 0` or
+   `p_filesz > p_memsz`; file range out of bounds or overflowing; non-power-of-
+   two or over-1-GiB `p_align`; `p_vaddr`/`p_offset` congruence or page
+   misalignment; virtual address/page-rounding overflow; mappings below the
+   null guard page (`0x1000`) or above `0x0000_8000_0000_0000`; page overlaps
+   between segments; segments overlapping the stack reservation; and an entry
+   point that is zero or outside the file-backed portion of an executable
+   segment (entry in BSS is refused). `PT_INTERP`/`PT_DYNAMIC` (dynamic
+   linking), `PT_TLS`, and executable `PT_GNU_STACK` are explicitly rejected.
+3. **Plan** (`elf/plan.rs`): produces a fixed-capacity `LoadPlan` with
+   page-aligned `LoadSegment` mappings, file offsets/sizes, BSS start/length,
+   final `Permissions`, image extent, program-header mapping address, and a
+   `StackPlan` (default: 8 MiB stack ending at `USER_ADDRESS_END - PAGE_SIZE`,
+   with a one-page unmapped guard below it). The default image-page limit is
+   512 MiB. `LoaderConfig` controls image limit, stack top/size, and guard size.
+4. **Map** (`elf/memory.rs` + `LoadPlan::map`): all address-space mutations go
+   through the `MemoryMapper` trait (`map`, `unmap`, `write`, `zero`,
+   `protect`). For each segment the loader maps the page range read/write and
+   **non-executable**, zeroes it, copies only the bounded file slice, zeroes
+   BSS, and finally applies the segment's final permissions with `protect`.
+   File contents are therefore never mapped directly into executable memory
+   and writable+executable mappings are never requested. Any failure releases
+   already-created mappings in reverse order; `MappedElf::release` consumes the
+   mapping metadata and unmaps every recorded region best-effort.
+5. **Stack and handoff** (`elf/handoff.rs`): `setup_initial_stack` maps the
+   stack read/write/non-executable, validates args/env (interior NUL bytes and
+   env entries not of the form `KEY=VALUE` with non-empty key are rejected),
+   and lays out a Linux x86_64-style initial stack: `argc`, `argv` pointers
+   with NULL terminator, `envp` pointers with NULL terminator, auxv pairs
+   (`AT_PHDR` when the program-header table is covered by a loaded segment,
+   `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE=0`, `AT_FLAGS=0`, `AT_ENTRY`,
+   `AT_NULL`), and NUL-terminated strings. `argv[0]` is not synthesized; args
+   are placed verbatim. `%rsp` is 16-byte aligned. `AT_RANDOM` is deliberately
+   omitted because no kernel entropy source exists, rather than fabricating
+   security-sensitive random bytes. `EntryState` is a plain description for a
+   future handoff; no CPU register is loaded and no privilege transition
+   occurs. `ExecutionHandoff` is a trait boundary with only test/mock
+   implementations in this repository.
+
+`Elf64Loader::load` composes plan → map → stack setup and returns a
+`PreparedProcess { mapped, state }`. `PreparedProcess::enter` only forwards
+`EntryState` to the caller-supplied `ExecutionHandoff`; `PreparedProcess::release`
+unmaps all image and stack regions. The crate provides **no production
+`MemoryMapper` or `ExecutionHandoff` backend**, so the loader cannot create a
+real address space, allocate physical pages, switch to ring 3, or run guest
+code.
+
+**Explicitly not supported (future work):**
+
+- dynamic executables, `ET_DYN`/PIE, `PT_INTERP`, shared libraries, dynamic
+  linker, symbol resolution, and relocations (static `ET_EXEC` only);
+- `PT_TLS` and thread-local storage setup;
+- other architectures, ELF32, big-endian ELF, relocatable objects (`ET_REL`);
+- file reading/storage, demand paging, ASLR, `AT_RANDOM`/other auxv entries
+  requiring kernel services, signal/exit semantics, and syscall interface;
+- any kernel-backed mapping, process creation, scheduling, user-mode entry, or
+  sandbox enforcement.
+
+The runtime registry is unchanged: `linux-elf-native` remains
+`Unavailable(NotImplemented)` because no real backend or probe exists, and a
+successful parse/plan/mock-map is not execution.
+
 ## 4. Planned Components (NOT implemented)
 
 ### 4.1 Execution Infrastructure
 
-No execution backend exists in this repository. In particular there is no
-process launcher, ELF loader, PE loader, syscall translator, sandbox enforcer,
-or permission database implementation. The planned responsibilities are:
+No real execution backend exists in this repository. In particular there is no
+kernel-backed loader backend, process launcher, PE loader, syscall translator,
+sandbox enforcer, or permission database implementation. The ELF64 loader
+foundation in §3.5 defines and tests parser/validator/plan/mapping/stack/handoff
+interfaces only. The planned responsibilities are:
 
 - accept an `ExecutionPlan` only from a genuinely `Available` runtime;
 - obtain an explicit permission profile before start (filesystem, network,
