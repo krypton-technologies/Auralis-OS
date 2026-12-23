@@ -244,7 +244,15 @@ pub extern "C" fn _start() -> ! {
 }
 
 /// Panic handler - called if the kernel panics.
-/// Prints panic information and halts the CPU.
+/// Since `panic = "abort"` is set, this will abort instead of unwind.
+#[panic_handler]
+fn panic_handler(_info: &PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Panic handler - called if the kernel panics.
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
     // Print panic header

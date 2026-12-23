@@ -37,7 +37,7 @@
 // ============================================================================
 
 use auralis_memory::{PhysAddr, VirtAddr, MemoryType, MemoryRegion, PteFlags, PAGE_SIZE, PAGE_SHIFT};
-use auralis_memory::{pml4_index, pdpt_index, pd_index, pt_index, len_to_frames, frames_to_len, align_phys_up, align_phys_down, phys_to_frame, frame_to_phys, is_phys_aligned};
+use auralis_memory::{pml4_index, pdpt_index, pd_index, pt_index, len_to_frames, frames_to_len, align_phys_up, align_phys_down, align_up, align_down, phys_to_frame, frame_to_phys, is_phys_aligned};
 
 // ============================================================================
 // Host-backed physical memory for page table testing
@@ -427,17 +427,17 @@ fn test_alignment_functions() {
     assert_eq!(align_phys_down(4097), 4096);
     assert_eq!(align_phys_down(8191), 4096);
     
-    // align_up
-    assert_eq!(align_up(0), 4096);
-    assert_eq!(align_up(1), 4096);
-    assert_eq!(align_up(4096), 4096);
-    assert_eq!(align_up(4097), 8192);
+    // align_up (takes page_size as second arg)
+    assert_eq!(align_up(0, PAGE_SIZE), 4096);
+    assert_eq!(align_up(1, PAGE_SIZE), 4096);
+    assert_eq!(align_up(4096, PAGE_SIZE), 4096);
+    assert_eq!(align_up(4097, PAGE_SIZE), 8192);
     
-    // align_down
-    assert_eq!(align_down(0), 0);
-    assert_eq!(align_down(1), 0);
-    assert_eq!(align_down(4096), 4096);
-    assert_eq!(align_down(4097), 4096);
+    // align_down (takes page_size as second arg)
+    assert_eq!(align_down(0, PAGE_SIZE), 0);
+    assert_eq!(align_down(1, PAGE_SIZE), 0);
+    assert_eq!(align_down(4096, PAGE_SIZE), 4096);
+    assert_eq!(align_down(4097, PAGE_SIZE), 4096);
 }
 
 /// Test page table indexing functions from shared type.
