@@ -193,7 +193,7 @@ pub unsafe fn map_kernel_range(
     vaddr: VirtAddr,
     paddr: PhysAddr,
     size: usize,
-    flags: PteFlags,
+    _flags: PteFlags, // Prefixed underscore: intentionally unused in stub; real impl uses flags
 ) -> Result<(), ()> {
     // This will be implemented using the page table primitives from the memory module.
     // For now, validate alignment.

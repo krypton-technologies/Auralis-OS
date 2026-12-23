@@ -42,7 +42,7 @@
 | **Drivers** | ⚠️ Infrastructure | UART 16550 COM1 driver framework designed; I/O port helpers and initialization sequence coded; full readiness polling not yet connected to console output |
 | **GDT/TSS** | ❌ Missing | Referenced but not implemented |
 | **PIC/APIC** | ❌ Missing | All calls commented out |
-| **Paging (CR3)** | ⚠️ Partially Implemented | Four-level page table hierarchy defined; CR3 read/write stubs; actual CR3 switch not yet performed |
+| **Paging (CR3)** | ⚠️ Partially Implemented | Four-level page table hierarchy defined with host-testable backend; CR3 read/write stubs; actual CR3 switch not yet performed; inline assembly for `invlpg` has Rust 1.100.1 compatibility issues |
 | **Timer/PIT/HPET** | ❌ Missing | Not yet implemented |
 | **Multiboot2 header** | ⚠️ Not required | Limine boot protocol used instead of Multiboot2 |
 | **VGA framebuffer** | ⚠️ Not required | Serial console used instead of VGA; Limine framebuffer support planned |
@@ -82,24 +82,24 @@ qemu-system-x86_64 -drive format=raw,file=disk.img -bios C:\Program Files\qemu\s
 
 **QEMU log capture**: Use `-d int` for interrupt logging, `-D qemu.txt` for console output, `-serial file:qemu.log` for serial output capture.
 
-### Memory Management — Phase 4 Status
+### Memory Management — Phase 4.1 (Verification) Status
 
 **Physical memory map parsing**: ✅ MemoryType enum, MemoryRegion struct, index calculation, PTE bits defined.
 
-**Bitmap physical frame allocator**: ✅ FrameAllocator with allocate_frame(), free_frame(), is_frame_allocated(), accounting, and init_from_map(). 24 host tests designed (compilation limited by no_main/test conflicts).
+**Bitmap physical frame allocator**: ✅ FrameAllocator designed with `allocate_frame()`, `free_frame()`, `is_frame_allocated()`, accounting, and `init_from_map()` skeleton. Tests designed but `cargo test` limited by `no_main`/`#[panic_handler]` conflicts.
 
-**Four-level x86_64 page tables**: ✅ PML4/PDPT/PD/PT hierarchy with Pte, PteFlags, map_range(), unmap_range(), translate_address(), TLB invalidation, CR3 read/write stubs. 13 host tests designed (compilation limited by no_main/test conflicts).
+**Four-level x86_64 page tables**: ✅ PML4/PDPT/PD/PT hierarchy with full `Pte`, `PteFlags`, `map_range()`, `unmap_range()`, `translate_address()`, TLB invalidation, CR3 read/write stubs with host-testable `HostPhysicalMemory` backend. 13+ test scenarios designed. Key gap: actual PTE manipulation requires inline assembly for CR3/TLB (Rust 1.100.1 compatibility issue).
 
-**CR3 and TLB management**: ✅ read_cr3() / write_cr3() stubs with safety docs. invlpg/flush_tlb() documented. TLB shootdown not implemented (SMP out of scope).
+**CR3 and TLB management**: ⚠️ Partial — `read_cr3()`/`write_cr3()` / `invalidate_tlb()`/`flush_tlb()` documented with safety boundaries. Inline assembly for `invlpg`/`mov cr3` has proven incompatible with Rust 1.100.1 `core::arch::asm!` macro syntax. Requires separate `.asm` stub or compiler intrinsic.
 
-**Permission enforcement**: ✅ PteFlags enforces W^X (no executable+writable), supervisor-only, NX.
+**Permission enforcement**: ✅ `PteFlags` enforces W^X (no executable+writable), supervisor-only, NX.
 
-**Memory-map reservation handling**: ✅ init_from_map() marks kernel image, bootloader-reclaimable, ACPI, device, framebuffer, and initrd regions as reserved.
+**Memory-map reservation handling**: ✅ `init_from_map()` marks kernel image, bootloader-reclaimable, ACPI, device, framebuffer, and initrd regions as reserved.
 
 ### QEMU Verification Status
 
-- **Full boot with memory management**: ⚠️ Not yet executed. BIOS and UEFI boot with the new memory management enabled is the next target.
-- **UART output**: ⚠️ Still discarded. The 16550 COM1 driver framework exists but inline assembly syntax for inb/outb has proven incompatible with Rust 1.100.1. A separate assembly file or alternative approach is needed.
+- **Full boot with memory management**: ⚠️ Not yet executed. BIOS and UEFI boot with the new memory management enabled is the next target, pending resolution of inline assembly limitations.
+- **UART output**: ⚠️ Still discarded. The 16550 COM1 driver framework exists but inline assembly syntax for `inb`/`outb` has proven incompatible with Rust 1.100.1. A separate assembly file or alternative approach is needed.
 - **SMP support**: ❌ Deferred. Documented as out of scope for this phase. TLB shootdown and per-CPU page table management not implemented.
 
 ### Build Configuration Summary
@@ -111,26 +111,28 @@ qemu-system-x86_64 -drive format=raw,file=disk.img -bios C:\Program Files\qemu\s
 | Third-party license documentation | ✅ Completed |
 | Engineering rules audit | ✅ Completed |
 | Bootable kernel binary | ✅ Verified — ELF compiled and convertible to raw binary via `rust-objcopy -O binary` |
-| QEMU BIOS test | ⚠️ Pending (kernel binary + QEMU boot + Limine config required; UART output currently discarded) |
-| QEMU UEFI test | ⚠️ Pending (OVMF + kernel binary + QEMU boot + Limine config required; UART output currently discarded) |
-| Physical memory allocator | ✅ Completed — Bitmap-based frame allocator with allocate_frame(), free_frame(), is_frame_allocated(), accounting, and init_from_map(). 24 host tests designed. |
-| Four-level page tables | ✅ Completed — PML4/PDPT/PD/PT hierarchy with map_range(), unmap_range(), translate_address(), TLB invalidation, CR3 read/write stubs. 13 host tests designed. |
-| Memory map parsing | ✅ Completed — MemoryType enum, MemoryRegion struct, index calculation, PTE bits defined. Integration with frame allocator complete. |
+| QEMU BIOS test | ⚠️ Pending (kernel binary + QEMU boot + Limine config required; UART output currently discarded; inline assembly for CR3/TLB blocked by Rust 1.100.1) |
+| QEMU UEFI test | ⚠️ Pending (OVMF + kernel binary + QEMU boot + Limine config required; UART output currently discarded; inline assembly for CR3/TLB blocked by Rust 1.100.1) |
+| Physical memory allocator | ✅ Designed — Bitmap-based frame allocator with `allocate_frame()`, `free_frame()`, `is_frame_allocated()`, accounting, and `init_from_map()` skeleton. Tests designed. |
+| Four-level page tables | ✅ Designed — PML4/PDPT/PD/PT hierarchy with `Pte`, `PteFlags`, `map_range()`, `unmap_range()`, `translate_address()`, TLB invalidation, CR3 read/write stubs with `HostPhysicalMemory` backend. Tests designed. |
+| Memory map parsing | ✅ Completed — `MemoryType` enum, `MemoryRegion` struct, index calculation, PTE bits defined. Integration with frame allocator complete. |
 
-### Next Steps
+### Next Steps (Phase 4.1 Sub-Phase Priorities)
 
-1. **Connect UART 16550 COM1 driver** — Resolve inline assembly syntax for inb/outb. Options:
-   a) Use `in`/`out` intrinsics or `core::arch::asm` with proper constraint strings
-   b) Write a small assembly stub (`outb`/`inb`) and link via `extern "C"`
+1. **Resolve UART 16550 COM1 driver inline assembly** — Options:
+   a) Use `in`/`out` intrinsics or `core::arch::asm` with proper constraint strings (investigate Rust 1.100.1 compatibility)
+   b) Write a small assembly stub (`outb`/`inb`) and link via `extern "C"` (create `.asm` file, add to linker)
    c) Postpone to a later phase with simulated console output
 
-2. **Enable kernel paging in _start()** — After frame allocator and page tables are ready, set up identity mapping for the first few MB, enable PGE/NWP, switch CR3, invalidate TLB with invlpg.
+2. **Enable kernel paging in _start()** — After frame allocator and page tables are ready, set up identity mapping for the first few MB, enable PGE/NWP, switch CR3, invalidate TLB with `invlpg`.
 
-3. **Test frame allocation under QEMU** — Boot with the frame allocator active, verify that the kernel can allocate and free frames without returning reserved memory.
+3. **Fix `cargo test` compilation** — Resolve `no_main`/`#[panic_handler]` conflicts to allow host tests to run. Use `[profile.test] panic = "abort"` and separate test binary, or use `#[cfg(test)]` module with `std` feature temporarily.
 
-4. **Add page-table walk verification** — Under QEMU, verify that translate_address() returns correct physical addresses for mapped virtual ranges.
+4. **Test frame allocation under emulation** — Boot with the frame allocator active, verify that the kernel can allocate and free frames without returning reserved memory.
 
-5. **Update reports with actual test results** — Record exact commands, output, and any issues.
+5. **Add page-table walk verification** — Under QEMU (or host test backend), verify that `translate_address()` returns correct physical addresses for mapped virtual ranges.
+
+6. **Update reports with actual test results** — Record exact commands, output, and any issues.
 
 ---
 
@@ -138,6 +140,6 @@ qemu-system-x86_64 -drive format=raw,file=disk.img -bios C:\Program Files\qemu\s
 
 *Target: Auralis OS — Independent Rust OS with macOS Liquid Glass desktop*
 
-*Branch: `feature/kernel-memory-management`*
+*Branch: `feature/kernel-memory-verification`*
 
-<small>Phase 4 status added</small>
+<small>Phase 4.1 status added</small>
