@@ -13,3 +13,6 @@ panic = "abort"
 [[bin]]
 name = "auralis-os-kernel"
 path = "src/kernel.rs"
+
+[dependencies]
+auralis-memory = { path = "../auralis-memory" }

@@ -8,3 +8,6 @@ path = "src/lib.rs"
 
 [profile.test]
 panic = "abort"
+
+[dependencies]
+auralis-memory = { path = "../auralis-memory" }
