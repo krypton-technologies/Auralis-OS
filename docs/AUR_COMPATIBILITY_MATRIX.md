@@ -4,6 +4,10 @@
 
 This matrix documents which application formats AUR can currently identify using magic byte detection. Detection does NOT imply execution capability.
 
+**Implementation**: Magic byte detection implemented in `auralis-ur` Rust library (`detect_format()` function). Based on structural validation of format headers, not file extensions.
+
+| Format ID | Ecosystem | File Extensions | Magic Bytes (offset) | Detection Status | Metadata |
+
 ## 2. Supported Formats
 
 | Format ID | Ecosystem | File Extensions | Magic Bytes (offset) | Detection Status | Metadata |
