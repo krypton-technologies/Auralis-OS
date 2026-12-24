@@ -6,8 +6,5 @@ edition = "2021"
 [lib]
 path = "src/lib.rs"
 
-[profile.test]
-panic = "abort"
-
 [dependencies]
 auralis-memory = { path = "../auralis-memory" }

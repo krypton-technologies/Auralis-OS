@@ -1,695 +1,949 @@
 //! # Auralis OS Host Test Suite
 //!
-//! Tests for memory management algorithms against a mock physical memory backend.
-//! This test crate depends on the shared `auralis-memory` production code through Cargo,
-//! ensuring we test the actual implementation rather than duplicated code.
+//! Host tests for the exact production frame allocator and four-level x86_64
+//! paging algorithms exported by `auralis-memory`.
 //!
-//! ## Design
-//!
-//! - Tests execute against the actual `HostPhysicalMemory` implementation
-//! - Tests exercise page table walking, mapping, unmapping, and translation
-//! - Physical memory backend is mock-based, suitable for host execution
-//! - Kernel code retains `#![no_std]`; host tests use `std`
-//! - The test crate depends on `auralis-memory` for shared types and algorithms
-//!
-//! ## Test Architecture
-//!
-//! - `lib.rs` — test functions callable via `cargo test --lib`
-//! - `HostPhysicalMemory` — mock physical memory backend
-//! - `auralis-memory` — shared production types and algorithms
-//!
-//! ## Mock Hardware
-//!
-//! All tests use `HostPhysicalMemory` as a physical-memory backend.
-//! This provides mock read/write PTE operations without requiring real hardware.
-//!
-//! ## Shared Types
-//!
-//! All core memory types are imported from `auralis-memory`:
-//! - `PhysAddr`, `VirtAddr` — physical and virtual address types
-//! - `MemoryType`, `MemoryRegion` — memory map types
-//! - `PteFlags` — page table entry flags
-//! - Page shift constants and indexing functions
-//! - `phys_to_frame`, `frame_to_phys`, `len_to_frames`, `frames_to_len`
+//! This crate supplies only a `std`/`Vec`-backed [`PhysicalMemory`] backend and
+//! test fixtures. It intentionally contains no allocator or paging algorithm
+//! of its own: frame allocation, memory-map initialization, page-table
+//! traversal, mapping, unmapping, reclamation, and address translation all
+//! execute the shared `auralis-memory` code directly.
 
-// ============================================================================
-// Import shared production types from auralis-memory
-// ============================================================================
+use std::ops::Range;
 
-use auralis_memory::{PhysAddr, VirtAddr, MemoryType, MemoryRegion, PteFlags, PAGE_SIZE, PAGE_SHIFT};
-use auralis_memory::{pml4_index, pdpt_index, pd_index, pt_index, len_to_frames, frames_to_len, align_phys_up, align_phys_down, align_up, align_down, phys_to_frame, frame_to_phys, is_phys_aligned};
+use auralis_memory::{MemoryAccessError, PhysAddr, PhysicalMemory, PAGE_SIZE};
 
-// ============================================================================
-// Host-backed physical memory for page table testing
-// ============================================================================
-
-/// Host-backed physical memory for page table testing.
+/// Host-only physical-memory backend backed by a `Vec<u8>`.
 ///
-/// Provides a mock physical memory region that page table operations can
-/// read from and write to without requiring a real kernel memory setup.
-/// This struct uses the shared `PhysAddr` and `PteFlags` types from `auralis-memory`.
+/// Page tables and zero-page operations are serviced from this buffer. The
+/// production crate has no dependency on `Vec` or this backend.
+#[derive(Debug)]
 pub struct HostPhysicalMemory {
-    /// Memory buffer backing the physical page tables.
     memory: Vec<u8>,
-    /// Total size in bytes.
     size: usize,
 }
 
 impl HostPhysicalMemory {
-    /// Create a new `HostPhysicalMemory` with the given size.
-    ///
-    /// # Arguments
-    /// * `size` - Total size of the memory region in bytes must be page-aligned.
-    ///
-    /// # Returns
-    /// * `Ok(HostPhysicalMemory)` - Successfully created.
-    /// * `Err()` - Size is not page-aligned or is zero.
-    pub fn new(size: usize) -> Result<Self, ()> {
-        if size % PAGE_SIZE != 0 || size == 0 {
-            return Err(());
+    /// Create a page-aligned host physical-memory buffer.
+    pub fn new(size: usize) -> Result<Self, MemoryAccessError> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryAccessError::OutOfBounds);
         }
-        Ok(HostPhysicalMemory {
+        Ok(Self {
             memory: vec![0u8; size],
             size,
         })
     }
 
-    /// Read 8 bytes from physical address as u64.
-    ///
-    /// # Arguments
-    /// * `addr` - Physical address to read from (must be 8-byte aligned and in-bounds).
-    ///
-    /// # Returns
-    /// * `usize` - The 64-bit value read from memory.
-    ///
-    /// # Panics
-    /// If `addr + 8` overflows or exceeds `self.size`.
-    pub fn read_u64(&self, addr: usize) -> usize {
-        let end_check = match usize::checked_add(addr, 8) {
-            Some(end) => end,
-            None => panic!("Address overflow: 0x{:x} + 8 > usize::MAX", addr),
-        };
-        if end_check > self.size {
-            panic!("Address out of bounds: 0x{:x} (end 0x{:x} > size 0x{:x})", addr, end_check, self.size);
+    fn checked_range(&self, addr: usize, len: usize) -> Result<Range<usize>, MemoryAccessError> {
+        let end = addr.checked_add(len).ok_or(MemoryAccessError::Overflow)?;
+        if end > self.size {
+            return Err(MemoryAccessError::OutOfBounds);
         }
+        Ok(addr..end)
+    }
+
+    /// Read a 64-bit little-endian value from an 8-byte-aligned address.
+    pub fn read_u64(&self, addr: usize) -> Result<u64, MemoryAccessError> {
+        if addr % 8 != 0 {
+            return Err(MemoryAccessError::Unaligned);
+        }
+        let range = self.checked_range(addr, 8)?;
         let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&self.memory[addr..end_check]);
-        u64::from_le_bytes(bytes) as usize
+        bytes.copy_from_slice(&self.memory[range]);
+        Ok(u64::from_le_bytes(bytes))
     }
 
-    /// Write 8 bytes to physical address from u64.
-    ///
-    /// # Arguments
-    /// * `addr` - Physical address to write to (must be 8-byte aligned and in-bounds).
-    /// * `value` - The 64-bit value to write.
-    ///
-    /// # Panics
-    /// If `addr + 8` overflows or exceeds `self.size`.
-    pub fn write_u64(&mut self, addr: usize, value: usize) {
-        let end_check = match usize::checked_add(addr, 8) {
-            Some(end) => end,
-            None => panic!("Address overflow: 0x{:x} + 8 > usize::MAX", addr),
-        };
-        if end_check > self.size {
-            panic!("Address out of bounds: 0x{:x} (end 0x{:x} > size 0x{:x})", addr, end_check, self.size);
+    /// Write a 64-bit little-endian value to an 8-byte-aligned address.
+    pub fn write_u64(&mut self, addr: usize, value: u64) -> Result<(), MemoryAccessError> {
+        if addr % 8 != 0 {
+            return Err(MemoryAccessError::Unaligned);
         }
-        let bytes = (value as u64).to_le_bytes();
-        self.memory[addr..end_check].copy_from_slice(&bytes);
+        let range = self.checked_range(addr, 8)?;
+        self.memory[range].copy_from_slice(&value.to_le_bytes());
+        Ok(())
     }
 
-    /// Read a page table entry (PTE) from physical address.
-    ///
-    /// # Arguments
-    /// * `phys_addr` - Physical address of the PTE (must be 8-byte aligned and in-bounds).
-    /// * `idx` - Index within the page table (validated 0-511).
-    ///
-    /// # Returns
-    /// * `usize` - The 64-bit PTE value read from physical memory.
-    ///
-    /// # Panics
-    /// If `idx >= 512`.
-    pub fn read_pte_from_phys(&self, phys_addr: usize, idx: usize) -> usize {
-        if idx >= 512 {
-            panic!("PTE index {} out of range [0, 511]", idx);
-        }
-        self.read_u64(phys_addr)
-    }
-
-    /// Write a page table entry (PTE) to physical address.
-    ///
-    /// # Arguments
-    /// * `phys_addr` - Physical address of the PTE (must be 8-byte aligned and in-bounds).
-    /// * `value` - The 64-bit PTE value to write.
-    /// * `idx` - Index within the page table (validated 0-511).
-    ///
-    /// # Panics
-    /// If `idx >= 512`.
-    pub fn write_pte_to_phys(&mut self, phys_addr: usize, value: usize, idx: usize) {
-        if idx >= 512 {
-            panic!("PTE index {} out of range [0, 511]", idx);
-        }
-        self.write_u64(phys_addr, value)
-    }
-
-    /// Get the size of the memory region.
+    /// Total size of the host physical-memory buffer in bytes.
     pub fn size(&self) -> usize {
         self.size
     }
 
-    /// Check if an address is within the allocated region.
+    /// Return true if `addr` lies within the buffer.
     pub fn contains(&self, addr: usize) -> bool {
-        match usize::checked_sub(addr, 0) {
-            Some(_) => addr < self.size,
-            None => false,
+        addr < self.size
+    }
+
+    /// Expose the raw bytes for backend-level assertions.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.memory
+    }
+}
+
+impl PhysicalMemory for HostPhysicalMemory {
+    fn read_u64_phys(&self, addr: PhysAddr) -> Result<u64, MemoryAccessError> {
+        self.read_u64(addr.0)
+    }
+
+    fn write_u64_phys(&mut self, addr: PhysAddr, value: u64) -> Result<(), MemoryAccessError> {
+        self.write_u64(addr.0, value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use auralis_memory::{
+        align_down, align_phys_down, align_phys_up, align_up, checked_align_up,
+        checked_frame_to_phys, checked_frames_to_len, checked_len_to_frames, frame_to_phys,
+        frames_to_len, is_canonical_vaddr, is_mapped, is_phys_aligned, is_valid_phys_frame,
+        len_to_frames, map_page, map_range, pd_index, pdpt_index, phys_to_frame, pml4_index,
+        pt_index, translate_address, unmap_page, unmap_range, AllocError, FrameAllocator,
+        FrameSource, MemoryRegion, MemoryType, PageLevel, PagingError, Pte, PteFlags, VirtAddr,
+        MAX_PHYS_ADDR, MAX_PHYS_ADDR_CONST, PAGE_MASK, PAGE_OFFSET_MASK_LOWER, PAGE_SHIFT,
+        PDPT_IDX_MASK, PDPT_SHIFT, PD_IDX_MASK, PD_SHIFT, PML4_IDX_MASK, PML4_SHIFT, PT_IDX_MASK,
+        PT_SHIFT,
+    };
+
+    // ============================================================================
+    // Shared test fixtures
+    // ============================================================================
+
+    type TestAllocator = FrameAllocator<1>;
+
+    const TEST_FRAMES: usize = 64;
+    const HIGH_BASE: usize = 0xFFFF_8000_0000_0000;
+
+    fn new_host_memory() -> HostPhysicalMemory {
+        HostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE).expect("host backend")
+    }
+
+    fn new_test_allocator() -> TestAllocator {
+        TestAllocator::new(TEST_FRAMES).expect("allocator capacity")
+    }
+
+    fn new_paging_env() -> (HostPhysicalMemory, TestAllocator, PhysAddr) {
+        let mut memory = new_host_memory();
+        let mut frames = new_test_allocator();
+        let root = frames.allocate_phys_frame().expect("root frame");
+        memory.zero_frame(root).expect("zero root");
+        (memory, frames, root)
+    }
+
+    // ============================================================================
+    // Shared address, layout, PTE, and backend tests
+    // ============================================================================
+
+    #[test]
+    fn test_shared_address_constants_and_canonical_checks() {
+        assert_eq!(PAGE_SIZE, 4096);
+        assert_eq!(PAGE_SHIFT, 12);
+        assert_eq!(PAGE_MASK, 0xFFF);
+        assert_eq!(PAGE_OFFSET_MASK_LOWER, PAGE_MASK);
+        assert_eq!(MAX_PHYS_ADDR_CONST, 1usize << 52);
+
+        assert!(is_canonical_vaddr(0));
+        assert!(is_canonical_vaddr(0x0000_7FFF_FFFF_F000));
+        assert!(!is_canonical_vaddr(0x0000_8000_0000_0000));
+        assert!(!is_canonical_vaddr(0xFFFF_7FFF_FFFF_F000));
+        assert!(is_canonical_vaddr(0xFFFF_8000_0000_0000));
+        assert!(is_canonical_vaddr(0xFFFF_FFFF_FFFF_F000));
+
+        assert!(is_valid_phys_frame(PhysAddr(0x1000)));
+        assert!(!is_valid_phys_frame(PhysAddr(0x1001)));
+        assert!(!is_valid_phys_frame(PhysAddr(MAX_PHYS_ADDR)));
+
+        assert_eq!(phys_to_frame(PhysAddr(0x10000)), 16);
+        assert_eq!(frame_to_phys(16), PhysAddr(0x10000));
+        assert_eq!(checked_frame_to_phys(16), Some(PhysAddr(0x10000)));
+        assert_eq!(checked_frame_to_phys(usize::MAX), None);
+    }
+
+    #[test]
+    fn test_shared_alignment_and_frame_count_arithmetic() {
+        assert_eq!(align_up(0, PAGE_SIZE), 0);
+        assert_eq!(align_up(1, PAGE_SIZE), PAGE_SIZE);
+        assert_eq!(align_up(PAGE_SIZE, PAGE_SIZE), PAGE_SIZE);
+        assert_eq!(align_down(PAGE_SIZE + 1, PAGE_SIZE), PAGE_SIZE);
+        assert_eq!(align_phys_up(1), PAGE_SIZE);
+        assert_eq!(align_phys_down(PAGE_SIZE + 1), PAGE_SIZE);
+        assert_eq!(checked_align_up(usize::MAX, PAGE_SIZE), None);
+
+        assert_eq!(len_to_frames(0), 0);
+        assert_eq!(len_to_frames(1), 1);
+        assert_eq!(len_to_frames(PAGE_SIZE), 1);
+        assert_eq!(len_to_frames(PAGE_SIZE + 1), 2);
+        assert_eq!(checked_len_to_frames(8192), Some(2));
+        assert_eq!(frames_to_len(3), 3 * PAGE_SIZE);
+        assert_eq!(checked_frames_to_len(3), Some(3 * PAGE_SIZE));
+        assert_eq!(checked_frames_to_len(usize::MAX), None);
+
+        assert!(is_phys_aligned(PhysAddr(0)));
+        assert!(is_phys_aligned(PhysAddr(PAGE_SIZE)));
+        assert!(!is_phys_aligned(PhysAddr(PAGE_SIZE + 1)));
+    }
+
+    #[test]
+    fn test_shared_page_table_indexing_helpers() {
+        assert_eq!(
+            (PML4_SHIFT, PDPT_SHIFT, PD_SHIFT, PT_SHIFT),
+            (39, 30, 21, 12)
+        );
+        assert_eq!(
+            (PML4_IDX_MASK, PDPT_IDX_MASK, PD_IDX_MASK, PT_IDX_MASK),
+            (0x1FF, 0x1FF, 0x1FF, 0x1FF)
+        );
+
+        let vaddr = 0xFFFF_8000_1234_5678usize;
+        assert_eq!(pml4_index(vaddr), PageLevel::PML4.index(vaddr));
+        assert_eq!(pdpt_index(vaddr), PageLevel::PDPT.index(vaddr));
+        assert_eq!(pd_index(vaddr), PageLevel::PD.index(vaddr));
+        assert_eq!(pt_index(vaddr), PageLevel::PT.index(vaddr));
+        assert_eq!(PageLevel::PML4.shift(), 39);
+        assert_eq!(PageLevel::PDPT.mask(), 0x1FF);
+    }
+
+    #[test]
+    fn test_shared_pte_flags_and_entry_round_trip() {
+        let mut flags = PteFlags::default();
+        assert_eq!(flags, PteFlags::empty());
+        assert_eq!(flags.bits(), 0);
+        flags.set_present(true);
+        flags.set_writable(true);
+        flags.set_user(true);
+        flags.set_nx(true);
+        assert!(flags.is_present());
+        assert!(flags.is_writable());
+        assert!(flags.is_user());
+        assert!(flags.is_nx());
+        assert!(flags.is_wx_safe());
+
+        let bits = flags.bits();
+        assert_eq!(PteFlags::from_bits(bits), flags);
+        assert_ne!(bits & (1 << 0), 0);
+        assert_ne!(bits & (1 << 1), 0);
+        assert_ne!(bits & (1 << 2), 0);
+        assert_ne!(bits & (1 << 63), 0);
+
+        let pte = Pte::from_phys(PhysAddr(0x1234_5000), flags).expect("valid aligned frame");
+        assert_eq!(pte.phys_addr(), PhysAddr(0x1234_5000));
+        assert_eq!(pte.pfn(), 0x12345);
+        assert!(pte.is_present());
+        assert!(pte.is_writable());
+        assert!(pte.is_user());
+        assert!(pte.is_nx());
+        assert!(!pte.is_huge());
+        assert_eq!(Pte::from_raw(pte.raw()), pte);
+        assert!(Pte::from_phys(PhysAddr(0x1234_5001), flags).is_none());
+        assert!(Pte::from_phys(PhysAddr(MAX_PHYS_ADDR), flags).is_none());
+
+        let mut bad_wx = PteFlags::empty();
+        bad_wx.present = true;
+        bad_wx.writable = true;
+        assert!(!bad_wx.is_wx_safe());
+    }
+
+    #[test]
+    fn test_host_physical_memory_backend_bounds_and_alignment() {
+        let mut memory = HostPhysicalMemory::new(2 * PAGE_SIZE).expect("valid backend");
+        assert_eq!(memory.size(), 2 * PAGE_SIZE);
+        assert!(memory.contains(0));
+        assert!(memory.contains(memory.size() - 1));
+        assert!(!memory.contains(memory.size()));
+
+        memory.write_u64(0, 0xDEAD_BEEF_CAFE_BABE).unwrap();
+        assert_eq!(memory.read_u64(0).unwrap(), 0xDEAD_BEEF_CAFE_BABE);
+
+        let last = memory.size() - 8;
+        memory.write_u64(last, 0x1234_5678_9ABC_DEF0).unwrap();
+        assert_eq!(memory.read_u64(last).unwrap(), 0x1234_5678_9ABC_DEF0);
+
+        assert_eq!(memory.read_u64(1), Err(MemoryAccessError::Unaligned));
+        assert_eq!(memory.write_u64(1, 0), Err(MemoryAccessError::Unaligned));
+        assert_eq!(
+            memory.read_u64(memory.size()),
+            Err(MemoryAccessError::OutOfBounds)
+        );
+        assert_eq!(
+            memory.read_u64(usize::MAX - 3),
+            Err(MemoryAccessError::Overflow)
+        );
+
+        assert!(HostPhysicalMemory::new(0).is_err());
+        assert!(HostPhysicalMemory::new(PAGE_SIZE + 1).is_err());
+    }
+
+    #[test]
+    fn test_host_backend_zero_frame_clears_entire_page() {
+        let mut memory = HostPhysicalMemory::new(PAGE_SIZE).expect("one page");
+        for index in 0..512usize {
+            memory.write_u64(index * 8, 0xA5A5_A5A5_A5A5_A5A5).unwrap();
         }
+        memory.zero_frame(PhysAddr(0)).unwrap();
+        assert!(memory.as_slice().iter().all(|byte| *byte == 0));
+        assert_eq!(
+            memory.zero_frame(PhysAddr(1)),
+            Err(MemoryAccessError::Unaligned)
+        );
     }
-}
 
-// ============================================================================
-// Test functions (callable via cargo test --lib)
-// ============================================================================
+    // ============================================================================
+    // Production frame allocator tests
+    // ============================================================================
 
-/// Basic backend operations test.
-///
-/// Tests that the `HostPhysicalMemory` backend correctly stores and retrieves
-/// written values, and that containment checks work properly.
-#[test]
-fn test_hostphysicalmemory_basic() {
-    let mut mem = HostPhysicalMemory::new(4 * 1024 * 1024).expect("Failed to create memory backend");
+    #[test]
+    fn test_allocator_allocate_free_and_double_free() {
+        let mut allocator = FrameAllocator::<1>::new(TEST_FRAMES).expect("valid capacity");
+        assert_eq!(allocator.total_frame_count(), TEST_FRAMES);
+        assert_eq!(allocator.free_frame_count(), TEST_FRAMES);
 
-    // Write a test value
-    let test_value: usize = 0xDEADBEEF12345678usize;
-    mem.write_u64(0, test_value);
+        let first = allocator.allocate_frame().expect("frame available");
+        let second = allocator.allocate_frame().expect("frame available");
+        assert_eq!((first, second), (0, 1));
+        assert!(allocator.is_frame_allocated(0));
+        assert!(allocator.is_frame_allocated(1));
+        assert_eq!(allocator.free_frame_count(), TEST_FRAMES - 2);
 
-    // Read it back
-    let read_value = mem.read_u64(0);
-
-    // Verify round-trip
-    assert_eq!(read_value, test_value,
-        "Write/read round-trip failed: got 0x{:x}, expected 0x{:x}",
-        read_value, test_value);
-
-    // Verify memory contains itself
-    assert!(mem.contains(0), "Memory should contain address 0");
-    assert!(mem.contains(mem.size() - 8), "Memory should contain last address");
-    assert!(!mem.contains(mem.size()), "Memory should not contain out-of-bounds address");
-
-    // Test boundary write
-    let boundary_addr = mem.size() - 8;
-    mem.write_u64(boundary_addr, 0xCAFEBABE56789ABCusize);
-    let boundary_read = mem.read_u64(boundary_addr);
-    assert_eq!(boundary_read, 0xCAFEBABE56789ABCusize,
-        "Boundary write/read failed: got 0x{:x}, expected 0x{:x}",
-        boundary_read, 0xCAFEBABE56789ABCusize);
-}
-
-/// Test that page table layout constants are correct AND actually assert them.
-///
-/// This test explicitly asserts each constant value imported from the shared
-/// `auralis-memory` production code, ensuring the page table layout is correctly
-/// defined and consistent between kernel and test code.
-#[test]
-fn test_page_table_layout() {
-    // PML4 shift should be 39 (9 bits for PML4 index, top 5 bits of 39-bit virtual address)
-    // Constant imported from auralis-memory production code
-    assert_eq!(auralis_memory::PML4_SHIFT, 39, "PML4 shift should be 39");
-
-    // PDPT shift should be 30
-    assert_eq!(auralis_memory::PDPT_SHIFT, 30, "PDPT shift should be 30");
-
-    // PD shift should be 21
-    assert_eq!(auralis_memory::PD_SHIFT, 21, "PD shift should be 21");
-
-    // PT shift should be 12
-    assert_eq!(auralis_memory::PT_SHIFT, 12, "PT shift should be 12");
-
-    // Masks (9 bits = 0x1FF)
-    // Constants imported from auralis-memory production code
-    assert_eq!(auralis_memory::PML4_IDX_MASK, 0x1FF, "PML4 index mask should be 0x1FF");
-    assert_eq!(auralis_memory::PDPT_IDX_MASK, 0x1FF, "PDPT index mask should be 0x1FF");
-    assert_eq!(auralis_memory::PD_IDX_MASK, 0x1FF, "PD index mask should be 0x1FF");
-    assert_eq!(auralis_memory::PT_IDX_MASK, 0x1FF, "PT index mask should be 0x1FF");
-
-    // Page size
-    assert_eq!(auralis_memory::PAGE_SIZE, 4096, "Page size should be 4096");
-
-    // Page mask = (1 << 12) - 1 = 0xFFF
-    assert_eq!((1usize << 12) - 1, auralis_memory::PAGE_MASK, "Page mask should be (1 << 12) - 1 = 0xFFF");
-}
-
-/// Test HostPhysicalMemory with various sizes.
-#[test]
-fn test_hostphysicalmemory_sizes() {
-    // Test page-aligned sizes
-    let _small = HostPhysicalMemory::new(4096);    // 1 page
-    let _medium = HostPhysicalMemory::new(4 * 1024);   // 4 pages
-    let _large = HostPhysicalMemory::new(1 * 1024 * 1024);   // 256 pages
-    let _huge = HostPhysicalMemory::new(4 * 1024 * 1024);   // 1024 pages
-
-    // Non-page-aligned sizes should fail
-    assert!(HostPhysicalMemory::new(100).is_err(), "Size 100 should fail (not page-aligned)");
-    assert!(HostPhysicalMemory::new(4097).is_err(), "Size 4097 should fail (not page-aligned)");
-    assert!(HostPhysicalMemory::new(0).is_err(), "Size 0 should fail");
-}
-
-/// Test that read/out-of-bounds panics correctly.
-#[test]
-#[should_panic(expected = "Address out of bounds")]
-fn test_hostphysicalmemory_oob_read() {
-    let mem = HostPhysicalMemory::new(4096).expect("should work");
-    // Try to read beyond the allocated region
-    let _ = mem.read_u64(4096); // One past the end
-}
-
-/// Test that write/out-of-bounds panics correctly.
-#[test]
-#[should_panic(expected = "Address out of bounds")]
-fn test_hostphysicalmemory_oob_write() {
-    let mut mem = HostPhysicalMemory::new(4096).expect("should work");
-    // Try to write beyond the allocated region
-    let _ = mem.write_u64(4096, 0xDEADBEEF); // One past the end
-}
-
-/// Test contains behavior.
-#[test]
-fn test_hostphysicalmemory_contains() {
-    let mem = HostPhysicalMemory::new(8192).expect("should work");
-
-    // Address 0 should be contained
-    assert!(mem.contains(0));
-    // Last valid address should be contained
-    assert!(mem.contains(mem.size() - 1));
-    // Exact size should not be contained
-    assert!(!mem.contains(mem.size()));
-    // Negative-sized check (usize can't be negative, but test the boundary)
-    assert!(!mem.contains(mem.size() + 1));
-}
-
-// PTE index handling tests
-/// Test PTE index validation in read_pte_from_phys.
-#[test]
-#[should_panic(expected = "PTE index out of range")]
-fn test_hostphysicalmemory_pte_idx_too_large() {
-    let mem = HostPhysicalMemory::new(4096).expect("should work");
-    let _ = mem.read_pte_from_phys(0, 512); // Index out of range
-}
-
-/// Test PTE index validation in write_pte_to_phys.
-#[test]
-#[should_panic(expected = "PTE index out of range")]
-fn test_hostphysicalmemory_pte_idx_too_large_write() {
-    let mut mem = HostPhysicalMemory::new(4096).expect("should work");
-    let _ = mem.write_pte_to_phys(0, 0, 512); // Index out of range
-}
-
-/// Test size behavior.
-#[test]
-fn test_hostphysicalmemory_size() {
-    let mem = HostPhysicalMemory::new(8192).expect("should work");
-    assert_eq!(mem.size(), 8192);
-    let _small = HostPhysicalMemory::new(4096).expect("should work");
-    assert_eq!(_small.size(), 4096);
-}
-
-/// Test PhysAddr/VirtAddr shared type from auralis-memory.
-#[test]
-fn test_shared_physaddr_type() {
-    let pa: PhysAddr = 0x1000usize.into();
-    let va: VirtAddr = 0x2000usize.into();
-    
-    // PhysAddr should be repr(transparent) over usize
-    assert_eq!(pa.0, 0x1000);
-    assert_eq!(va.0, 0x2000);
-    
-    // Conversion from usize
-    let pa2: PhysAddr = PhysAddr(0x1000);
-    let va2: VirtAddr = VirtAddr(0x2000);
-    assert_eq!(pa2, pa);
-    assert_eq!(va2, va);
-}
-
-/// Test VirtAddr from shared type.
-#[test]
-fn test_virtaddr_from_usize() {
-    let va: VirtAddr = 0xFFFF_8000_0000_1000usize.into();
-    assert_eq!(va.0, 0xFFFF_8000_0000_1000);
-}
-
-/// Test PhysAddr from_usize conversion.
-#[test]
-fn test_physaddr_from_usize() {
-    let pa: PhysAddr = PhysAddr(0x1000usize);
-    assert_eq!(pa.0, 0x1000);
-}
-
-/// Test MemoryType enum from shared type.
-#[test]
-fn test_memorytype_variants() {
-    // Available memory
-    let avail = MemoryType::Available;
-    assert_eq!(avail as u32, 0);
-    
-    // Kernel image
-    let kernel = MemoryType::KernelImage;
-    assert_eq!(kernel as u32, 2);
-    
-    // ACPI
-    let acpi = MemoryType::ACPI;
-    assert_eq!(acpi as u32, 3);
-    
-    // Device memory
-    let device = MemoryType::DeviceMemory;
-    assert_eq!(device as u32, 4);
-    
-    // Framebuffer
-    let fb = MemoryType::Framebuffer;
-    assert_eq!(fb as u32, 5);
-    
-    // APIC
-    let apic = MemoryType::APIC;
-    assert_eq!(apic as u32, 6);
-}
-
-/// Test MemoryRegion struct from shared type.
-#[test]
-fn test_memoryregion() {
-    let region = MemoryRegion {
-        base: PhysAddr(0x100000),
-        length: 4 * 1024,
-        memory_type: MemoryType::Available,
-    };
-    
-    assert_eq!(region.base.0, 0x100000);
-    assert_eq!(region.length, 4 * 1024);
-    assert_eq!(region.memory_type, MemoryType::Available);
-}
-
-/// Test page frame conversion functions from shared type.
-#[test]
-fn test_phys_to_frame_and_back() {
-    let addr: usize = 0x10000; // 64 KiB
-    let frame = phys_to_frame(PhysAddr(addr));
-    let back = frame_to_phys(frame);
-    
-    // 0x10000 / 4096 = 16 frames
-    assert_eq!(frame, 16);
-    assert_eq!(back.0, 0x10000);
-}
-
-/// Test frame count conversion functions from shared type.
-#[test]
-fn test_frame_count_conversions() {
-    assert_eq!(len_to_frames(0), 0);
-    assert_eq!(len_to_frames(4095), 1); // Rounds up
-    assert_eq!(len_to_frames(4096), 1);
-    assert_eq!(len_to_frames(4097), 2);
-    assert_eq!(len_to_frames(8192), 2);
-    
-    assert_eq!(frames_to_len(0), 0);
-    assert_eq!(frames_to_len(1), 4096);
-    assert_eq!(frames_to_len(2), 8192);
-    assert_eq!(frames_to_len(3), 12288);
-}
-
-/// Test alignment functions from shared type.
-#[test]
-fn test_alignment_functions() {
-    // align_phys_up
-    assert_eq!(align_phys_up(0), 0);
-    assert_eq!(align_phys_up(1), 4096);
-    assert_eq!(align_phys_up(4096), 4096);
-    assert_eq!(align_phys_up(4097), 8192);
-    
-    // align_phys_down
-    assert_eq!(align_phys_down(0), 0);
-    assert_eq!(align_phys_down(1), 0);
-    assert_eq!(align_phys_down(4096), 4096);
-    assert_eq!(align_phys_down(4097), 4096);
-    assert_eq!(align_phys_down(8191), 4096);
-    
-    // align_up (takes page_size as second arg)
-    assert_eq!(align_up(0, PAGE_SIZE), 4096);
-    assert_eq!(align_up(1, PAGE_SIZE), 4096);
-    assert_eq!(align_up(4096, PAGE_SIZE), 4096);
-    assert_eq!(align_up(4097, PAGE_SIZE), 8192);
-    
-    // align_down (takes page_size as second arg)
-    assert_eq!(align_down(0, PAGE_SIZE), 0);
-    assert_eq!(align_down(1, PAGE_SIZE), 0);
-    assert_eq!(align_down(4096, PAGE_SIZE), 4096);
-    assert_eq!(align_down(4097, PAGE_SIZE), 4096);
-}
-
-/// Test page table indexing functions from shared type.
-#[test]
-fn test_page_table_indexing() {
-    // Test with a virtual address that has specific indices
-    // PML4 at bits 39-51, PDPT at bits 30-38, PD at bits 21-29, PT at bits 12-20
-    
-    // A address with PML4 index 0, PDPT index 0, PD index 0, PT index 0, offset 0
-    let test_vaddr: usize = 0; // 0 in all indices
-    
-    let pml4_idx = pml4_index(test_vaddr);
-    let pdpt_idx = pdpt_index(test_vaddr);
-    let pd_idx = pd_index(test_vaddr);
-    let pt_idx = pt_index(test_vaddr);
-    
-    // All should be 0 for virtual address 0
-    assert_eq!(pml4_idx, 0);
-    assert_eq!(pdpt_idx, 0);
-    assert_eq!(pd_idx, 0);
-    assert_eq!(pt_idx, 0);
-}
-
-/// Test is_phys_aligned function from shared type.
-#[test]
-fn test_phys_aligned() {
-    let aligned = PhysAddr(4096);
-    let unaligned = PhysAddr(4097);
-    
-    assert!(is_phys_aligned(aligned));
-    assert!(!is_phys_aligned(unaligned));
-    
-    // Also test with usize 0
-    assert!(is_phys_aligned(PhysAddr(0)));
-    assert!(!is_phys_aligned(PhysAddr(4097)));
-}
-
-/// Test PteFlags from shared type.
-#[test]
-fn test_pteflags() {
-    let flags = PteFlags {
-        present: true,
-        writable: true,
-        user: false,
-        wt: false,
-        cd: false,
-        accessed: false,
-        dirty: false,
-        ps: false,
-        global_flag: false,
-        nx: false,
-    };
-    
-    // bits() should return PRESENT | WRITABLE = 0x3
-    assert_eq!(flags.bits(), 0x3);
-    
-    // from_bits
-    let flags2 = PteFlags::from_bits(0x3);
-    assert_eq!(flags2.present, true);
-    assert_eq!(flags2.writable, true);
-    assert_eq!(flags2.user, false);
-    assert_eq!(flags2.nx, false);
-    
-    // from_bits with more flags
-    let flags3 = PteFlags::from_bits(0x83); // PRESENT | WRITABLE | NX
-    assert_eq!(flags3.present, true);
-    assert_eq!(flags3.writable, true);
-    assert_eq!(flags3.nx, true);
-    assert_eq!(flags3.user, false);
-}
-
-/// Test MemoryRegion with different memory types.
-#[test]
-fn test_memoryregion_types() {
-    // Bootloader reclaimable
-    let br = MemoryRegion {
-        base: PhysAddr(0x0),
-        length: 1024,
-        memory_type: MemoryType::BootloaderReclaimable,
-    };
-    assert_eq!(br.memory_type as u32, 1);
-    
-    // Initrd
-    let initrd = MemoryRegion {
-        base: PhysAddr(0x0),
-        length: 1024,
-        memory_type: MemoryType::Initrd,
-    };
-    assert_eq!(initrd.memory_type as u32, 7);
-    
-    // Configuration table
-    let ct = MemoryRegion {
-        base: PhysAddr(0x0),
-        length: 1024,
-        memory_type: MemoryType::ConfigurationTable,
-    };
-    assert_eq!(ct.memory_type as u32, 8);
-    
-    // Count
-    assert_eq!(MemoryType::Count as u32, 9);
-}
-
-/// Test that PteFlags from auralis-memory matches kernel PteFlags behavior.
-#[test]
-fn test_pteflags_consistency() {
-    // Test that the shared PteFlags.bits() produces correct values
-    let mut flags = PteFlags::default();
-    flags.set_present(true);
-    flags.set_writable(true);
-    flags.set_user(true);
-    flags.set_nx(true);
-    
-    let bits = flags.bits();
-    assert!(bits & (1 << 0) != 0, "Present bit should be set");
-    assert!(bits & (1 << 1) != 0, "Writable bit should be set");
-    assert!(bits & (1 << 2) != 0, "User bit should be set");
-    assert!(bits & (1 << 63) != 0, "NX bit should be set");
-}
-
-/// Test default PteFlags.
-#[test]
-fn test_pteflags_default() {
-    let flags = PteFlags::default();
-    assert!(!flags.present);
-    assert!(!flags.writable);
-    assert!(!flags.user);
-    assert!(!flags.nx);
-    assert_eq!(flags.bits(), 0);
-}
-
-/// Test PteFlags setters and getters.
-#[test]
-fn test_pteflags_setters() {
-    let mut flags = PteFlags::default();
-    
-    flags.set_present(true);
-    assert!(flags.is_present());
-    
-    flags.set_writable(true);
-    assert!(flags.is_writable());
-    
-    flags.set_user(true);
-    assert!(flags.is_user());
-    
-    flags.set_nx(true);
-    assert!(flags.is_nx());
-}
-
-/// Test PteFlags from the auralis-memory crate is the same as used in kernel.
-/// This ensures the kernel and test code use identical PTE flag definitions.
-#[test]
-fn test_pteflags_shared_with_kernel() {
-    // The shared PteFlags should produce the same bit values as the kernel's PteFlags
-    use auralis_memory::PteFlags as SharedPteFlags;
-    
-    let shared = SharedPteFlags::from_bits(0x3);
-    assert!(shared.present);
-    assert!(shared.writable);
-    assert!(!shared.user);
-    assert!(!shared.nx);
-}
-
-/// Test VirtAddr with high half (canonical address).
-#[test]
-fn test_canonical_vaddr() {
-    // A canonical address in the high half of the virtual address space
-    let high_vaddr: usize = 0xFFFF_8000_0000_0000usize;
-    let va: VirtAddr = VirtAddr(high_vaddr);
-    assert_eq!(va.0, high_vaddr);
-    
-    // Offset within page
-    let offset_in_page: usize = 0x1000;
-    let va_with_offset: VirtAddr = VirtAddr(high_vaddr + offset_in_page);
-    assert_eq!(va_with_offset.0, high_vaddr + offset_in_page);
-    
-    // Page offset mask
-    let page_offset = va_with_offset.0 & (PAGE_SIZE - 1);
-    assert_eq!(page_offset, offset_in_page);
-}
-
-/// Test PhysAddr with physical address range validation.
-#[test]
-fn test_physaddr_range() {
-    // Low physical memory
-    let low_pa: PhysAddr = PhysAddr(0x0);
-    assert_eq!(low_pa.0, 0);
-    
-    // Memory above 1 MiB
-    let high_pa: PhysAddr = PhysAddr(0x100000);
-    assert_eq!(high_pa.0, 0x100000);
-    
-    // Page-aligned check
-    assert!(is_phys_aligned(low_pa));
-    assert!(!is_phys_aligned(PhysAddr(1)));
-}
-
-/// Test that len_to_frames and frames_to_len are inverses.
-#[test]
-fn test_len_frames_inverse() {
-    for length in &[0, 1, 100, 4095, 4096, 4097, 8192, 10000, 100000] {
-        let frames = len_to_frames(*length);
-        let back_length = frames_to_len(frames);
-        // back_length should be >= length (rounding up)
-        assert!(back_length >= *length, 
-            "frames_to_len(len_to_frames({})) = {} < {}", length, back_length, length);
+        assert_eq!(allocator.free_frame(first), Ok(()));
+        assert!(!allocator.is_frame_allocated(first));
+        assert_eq!(allocator.free_frame(first), Err(AllocError::DoubleFree));
+        assert_eq!(
+            allocator.free_frame(TEST_FRAMES),
+            Err(AllocError::OutOfBounds)
+        );
+        assert_eq!(allocator.free_frame_count(), TEST_FRAMES - 1);
     }
-}
 
-/// Test HostPhysicalMemory read/write with PhysAddr types from auralis-memory.
-#[test]
-fn test_hostphysicalmemory_pte_operations() {
-    let mut mem = HostPhysicalMemory::new(4 * 1024 * 1024).expect("Failed to create memory backend");
-    
-    // Write a PTE value at a physical address
-    let pte_value: usize = 0x0010_0001; // Present + writable, PFN = 1
-    let pte_idx: usize = 0; // First PTE entry
-    
-    // Write PTE through backend
-    mem.write_pte_to_phys(0, pte_value, pte_idx);
-    
-    // Read PTE back through backend
-    let read_value = mem.read_pte_from_phys(0, pte_idx);
-    
-    // Verify round-trip
-    assert_eq!(read_value, pte_value, "PTE write/read round-trip failed");
-}
+    #[test]
+    fn test_allocator_exhaustion_and_last_partial_word_frame() {
+        let mut allocator = FrameAllocator::<2>::new(70).expect("capacity is 128 frames");
+        assert_eq!(allocator.allocate_contiguous(70), Some(0));
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert!(allocator.allocate_frame().is_none());
+        assert!(allocator.is_frame_allocated(69));
+        assert!(allocator.is_frame_allocated(70));
 
-/// Test that the test crate uses the same PhysAddr/VirtAddr as the kernel.
-/// This is the key integration test: both kernel and test code depend on the
-/// same `auralis-memory` crate, ensuring type consistency.
-#[test]
-fn test_type_consistency_between_kernel_and_test() {
-    // Both kernel and test code import PhysAddr and VirtAddr from auralis-memory
-    // This test verifies the types are consistent
-    
-    use auralis_memory::{PhysAddr, VirtAddr};
-    
-    // Test that PhysAddr is a struct over usize
-    let pa: PhysAddr = PhysAddr(0x1234);
-    assert_eq!(pa.0, 0x1234);
-    
-    // Test that VirtAddr is a struct over usize
-    let va: VirtAddr = VirtAddr(0x5678);
-    assert_eq!(va.0, 0x5678);
-    
-    // Test that PhysAddr and VirtAddr can be used in the same contexts
-    let region = auralis_memory::MemoryRegion {
-        base: pa,
-        length: 4096,
-        memory_type: auralis_memory::MemoryType::Available,
-    };
-    assert_eq!(region.base.0, 0x1234);
-    assert_eq!(region.length, 4096);
-    assert_eq!(region.memory_type, auralis_memory::MemoryType::Available);
+        let mut full = FrameAllocator::<1>::new(64).expect("capacity is 64 frames");
+        for expected in 0..64usize {
+            assert_eq!(full.allocate_frame(), Some(expected));
+        }
+        assert_eq!(full.allocate_frame(), None);
+    }
+
+    #[test]
+    fn test_allocator_init_from_map_reserves_memory_and_kernel_image() {
+        let regions = [
+            MemoryRegion::new(PhysAddr(0x1000), 16 * PAGE_SIZE, MemoryType::Available),
+            MemoryRegion::new(PhysAddr(0x5000), 2 * PAGE_SIZE, MemoryType::DeviceMemory),
+            MemoryRegion::new(
+                PhysAddr(0x9000),
+                2 * PAGE_SIZE,
+                MemoryType::BootloaderReclaimable,
+            ),
+        ];
+        let mut allocator =
+            FrameAllocator::<1>::from_memory_map(&regions, PhysAddr(0x1000), PhysAddr(0x3000))
+                .expect("map fits and is aligned");
+
+        assert_eq!(allocator.total_frame_count(), 17);
+        assert!(allocator.is_frame_reserved(1));
+        assert!(allocator.is_frame_reserved(2));
+        assert!(allocator.is_frame_reserved(5));
+        assert!(allocator.is_frame_reserved(6));
+        assert!(allocator.is_frame_reserved(9));
+        assert!(allocator.is_frame_reserved(10));
+        assert!(allocator.is_frame_free(3));
+        assert!(allocator.is_frame_free(16));
+        assert_eq!(allocator.reserved_frame_count(), 6);
+        assert_eq!(allocator.free_frame_count(), 10);
+        assert_eq!(allocator.free_frame(5), Err(AllocError::ReservedFrame));
+
+        let mut allocated = Vec::new();
+        while let Some(frame) = allocator.allocate_frame() {
+            assert!(!allocator.is_frame_reserved(frame));
+            allocated.push(frame);
+        }
+        assert_eq!(allocated, vec![3, 4, 7, 8, 11, 12, 13, 14, 15, 16]);
+    }
+
+    #[test]
+    fn test_allocator_rejects_bad_maps_and_capacity_overflow() {
+        let mut allocator = FrameAllocator::<1>::new(TEST_FRAMES).expect("valid");
+        let misaligned = [MemoryRegion::new(
+            PhysAddr(0x1001),
+            PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&misaligned, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::InvalidAlignment)
+        );
+
+        let too_large = [MemoryRegion::new(
+            PhysAddr(0),
+            65 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&too_large, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::CapacityExceeded)
+        );
+
+        let reversed_kernel = [MemoryRegion::new(
+            PhysAddr(0),
+            PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&reversed_kernel, PhysAddr(0x2000), PhysAddr(0x1000)),
+            Err(AllocError::InvalidMemoryMap)
+        );
+        assert_eq!(
+            allocator.init_from_map(&[], PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_allocator_mark_ranges_reserved_and_contiguous() {
+        let mut allocator = FrameAllocator::<1>::new(TEST_FRAMES).expect("valid");
+        allocator.mark_range_allocated(0, 2).unwrap();
+        assert_eq!(allocator.free_frame_count(), TEST_FRAMES - 2);
+        assert_eq!(allocator.free_frame(0), Ok(()));
+        allocator.mark_range_reserved(4, 6).unwrap();
+        assert!(allocator.is_frame_reserved(4));
+        assert_eq!(allocator.free_frame(4), Err(AllocError::ReservedFrame));
+        assert_eq!(
+            allocator.mark_range_allocated(7, 6),
+            Err(AllocError::OutOfBounds)
+        );
+
+        // Free frames now start at indices 0,1,2,3,6,...; a 4-frame run starts at 0.
+        assert_eq!(allocator.allocate_contiguous(4), Some(0));
+        assert_eq!(allocator.allocate_contiguous(TEST_FRAMES), None);
+    }
+
+    // ============================================================================
+    // Production four-level paging algorithm tests
+    // ============================================================================
+
+    #[test]
+    fn test_paging_map_translate_unmap_single_page_and_offsets() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let free_after_root = frames.free_frame_count();
+        let vaddr = HIGH_BASE + 0x10_0000;
+        let paddr = PhysAddr(0x20_0000);
+
+        map_page(
+            root,
+            VirtAddr(vaddr),
+            paddr,
+            PteFlags::kernel_rw(),
+            &mut memory,
+            &mut frames,
+        )
+        .expect("single page mapped");
+        assert_eq!(frames.free_frame_count(), free_after_root - 3);
+        assert!(is_mapped(root, VirtAddr(vaddr), &memory));
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr), &memory),
+            Some(paddr)
+        );
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr + 0x123), &memory),
+            Some(PhysAddr(paddr.0 + 0x123))
+        );
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr + 0xFFF), &memory),
+            Some(PhysAddr(paddr.0 + 0xFFF))
+        );
+
+        unmap_page(root, VirtAddr(vaddr), &mut memory, &mut frames).expect("unmap");
+        assert_eq!(translate_address(root, VirtAddr(vaddr), &memory), None);
+        assert_eq!(frames.free_frame_count(), free_after_root);
+        // Unmapping an already-unmapped page is a no-op.
+        unmap_page(root, VirtAddr(vaddr), &mut memory, &mut frames).expect("idempotent unmap");
+        assert_eq!(frames.free_frame_count(), free_after_root);
+    }
+
+    #[test]
+    fn test_paging_map_range_across_page_table_boundary() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let free_after_root = frames.free_frame_count();
+        let vaddr = HIGH_BASE + 0x0020_0000 - PAGE_SIZE;
+        let paddr = PhysAddr(0x40_0000);
+        let size = 2 * PAGE_SIZE;
+
+        map_range(
+            root,
+            VirtAddr(vaddr),
+            paddr,
+            size,
+            PteFlags::user_rw(),
+            &mut memory,
+            &mut frames,
+        )
+        .expect("two pages spanning 2 MiB boundary");
+        // One PT for the first page, another PT for the second (PDPT/PD shared).
+        assert_eq!(frames.free_frame_count(), free_after_root - 4);
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr), &memory),
+            Some(paddr)
+        );
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr + PAGE_SIZE), &memory),
+            Some(PhysAddr(paddr.0 + PAGE_SIZE))
+        );
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr + PAGE_SIZE + 0x77), &memory),
+            Some(PhysAddr(paddr.0 + PAGE_SIZE + 0x77))
+        );
+
+        unmap_range(root, VirtAddr(vaddr), size, &mut memory, &mut frames).expect("unmap range");
+        assert_eq!(translate_address(root, VirtAddr(vaddr), &memory), None);
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr + PAGE_SIZE), &memory),
+            None
+        );
+        assert_eq!(frames.free_frame_count(), free_after_root);
+    }
+
+    #[test]
+    fn test_paging_unmap_reclaims_only_empty_intermediate_tables() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let free_after_root = frames.free_frame_count();
+        let vaddr = HIGH_BASE + 0x40_0000;
+        let paddr = PhysAddr(0x80_0000);
+
+        map_range(
+            root,
+            VirtAddr(vaddr),
+            paddr,
+            2 * PAGE_SIZE,
+            PteFlags::kernel_rw(),
+            &mut memory,
+            &mut frames,
+        )
+        .expect("map two pages");
+        assert_eq!(frames.free_frame_count(), free_after_root - 3);
+
+        unmap_page(root, VirtAddr(vaddr), &mut memory, &mut frames).expect("unmap first page");
+        assert_eq!(translate_address(root, VirtAddr(vaddr), &memory), None);
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr + PAGE_SIZE), &memory),
+            Some(PhysAddr(paddr.0 + PAGE_SIZE))
+        );
+        // The shared PT and its parents must stay allocated.
+        assert_eq!(frames.free_frame_count(), free_after_root - 3);
+
+        unmap_page(root, VirtAddr(vaddr + PAGE_SIZE), &mut memory, &mut frames)
+            .expect("unmap second page");
+        assert_eq!(frames.free_frame_count(), free_after_root);
+    }
+
+    #[test]
+    fn test_paging_rejects_wx_conflicts_and_invalid_flags() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let vaddr = VirtAddr(HIGH_BASE + 0x1000);
+        let paddr = PhysAddr(0x1000);
+
+        let mut writable_executable = PteFlags::empty();
+        writable_executable.present = true;
+        writable_executable.writable = true;
+        assert_eq!(
+            map_page(
+                root,
+                vaddr,
+                paddr,
+                writable_executable,
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::WriteExecuteConflict)
+        );
+
+        let mut not_present = PteFlags::kernel_rw();
+        not_present.present = false;
+        assert_eq!(
+            map_page(root, vaddr, paddr, not_present, &mut memory, &mut frames),
+            Err(PagingError::InvalidFlags)
+        );
+
+        let mut huge_leaf = PteFlags::kernel_rw();
+        huge_leaf.ps = true;
+        assert_eq!(
+            map_page(root, vaddr, paddr, huge_leaf, &mut memory, &mut frames),
+            Err(PagingError::InvalidFlags)
+        );
+
+        let mut read_only_executable = PteFlags::empty();
+        read_only_executable.present = true;
+        read_only_executable.user = true;
+        map_page(
+            root,
+            vaddr,
+            paddr,
+            read_only_executable,
+            &mut memory,
+            &mut frames,
+        )
+        .expect("read-only executable page is W^X safe");
+        assert_eq!(translate_address(root, vaddr, &memory), Some(paddr));
+        unmap_page(root, vaddr, &mut memory, &mut frames).unwrap();
+    }
+
+    #[test]
+    fn test_paging_rejects_misaligned_noncanonical_and_out_of_range_requests() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let good_vaddr = VirtAddr(HIGH_BASE);
+        let good_paddr = PhysAddr(0x1000);
+        let flags = PteFlags::kernel_ro();
+
+        assert_eq!(
+            map_page(
+                PhysAddr(0x1001),
+                good_vaddr,
+                good_paddr,
+                flags,
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::InvalidRoot)
+        );
+        assert_eq!(
+            map_page(
+                root,
+                VirtAddr(HIGH_BASE + 1),
+                good_paddr,
+                flags,
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::MisalignedAddress)
+        );
+        assert_eq!(
+            map_page(
+                root,
+                good_vaddr,
+                PhysAddr(0x1001),
+                flags,
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::MisalignedAddress)
+        );
+        assert_eq!(
+            map_range(
+                root,
+                good_vaddr,
+                good_paddr,
+                100,
+                flags,
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::MisalignedSize)
+        );
+        assert_eq!(
+            map_page(
+                root,
+                VirtAddr(0x0000_8000_0000_0000),
+                good_paddr,
+                flags,
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::NonCanonicalAddress)
+        );
+        assert_eq!(
+            map_page(
+                root,
+                good_vaddr,
+                PhysAddr(MAX_PHYS_ADDR),
+                flags,
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::PhysicalAddressOutOfRange)
+        );
+        assert_eq!(
+            map_range(
+                root,
+                good_vaddr,
+                PhysAddr(MAX_PHYS_ADDR - PAGE_SIZE),
+                2 * PAGE_SIZE,
+                flags,
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::PhysicalAddressOutOfRange)
+        );
+    }
+
+    #[test]
+    fn test_paging_rejects_collision_without_overwriting_mapping() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let free_after_root = frames.free_frame_count();
+        let vaddr = VirtAddr(HIGH_BASE + 0x80_0000);
+        let first_paddr = PhysAddr(0x20_0000);
+        let second_paddr = PhysAddr(0x30_0000);
+
+        map_page(
+            root,
+            vaddr,
+            first_paddr,
+            PteFlags::kernel_ro(),
+            &mut memory,
+            &mut frames,
+        )
+        .unwrap();
+        let free_after_first = frames.free_frame_count();
+        assert_eq!(
+            map_page(
+                root,
+                vaddr,
+                second_paddr,
+                PteFlags::kernel_ro(),
+                &mut memory,
+                &mut frames
+            ),
+            Err(PagingError::AlreadyMapped)
+        );
+        assert_eq!(translate_address(root, vaddr, &memory), Some(first_paddr));
+        assert_eq!(frames.free_frame_count(), free_after_first);
+        unmap_page(root, vaddr, &mut memory, &mut frames).unwrap();
+        assert_eq!(frames.free_frame_count(), free_after_root);
+    }
+
+    #[test]
+    fn test_paging_missing_tables_translate_none_and_unmap_is_noop() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let free_after_root = frames.free_frame_count();
+        let vaddr = VirtAddr(HIGH_BASE + 0x1234_000);
+
+        assert_eq!(translate_address(root, vaddr, &memory), None);
+        unmap_page(root, vaddr, &mut memory, &mut frames).expect("unmapped is no-op");
+        unmap_range(root, vaddr, 3 * PAGE_SIZE, &mut memory, &mut frames).expect("range no-op");
+        assert_eq!(frames.free_frame_count(), free_after_root);
+    }
+
+    #[test]
+    fn test_paging_frame_exhaustion_rolls_back_partial_range() {
+        let mut memory = HostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE).expect("backend");
+        let mut frames = FrameAllocator::<1>::new(4).expect("valid");
+        let root = frames.allocate_phys_frame().unwrap();
+        memory.zero_frame(root).unwrap();
+        assert_eq!(frames.free_frame_count(), 3);
+
+        let vaddr = HIGH_BASE + 0x0020_0000 - PAGE_SIZE;
+        let result = map_range(
+            root,
+            VirtAddr(vaddr),
+            PhysAddr(0x100000),
+            2 * PAGE_SIZE,
+            PteFlags::kernel_rw(),
+            &mut memory,
+            &mut frames,
+        );
+        assert_eq!(result, Err(PagingError::FrameAllocationFailed));
+        // The first page and all three tables allocated for it must be rolled back.
+        assert_eq!(translate_address(root, VirtAddr(vaddr), &memory), None);
+        assert_eq!(
+            translate_address(root, VirtAddr(vaddr + PAGE_SIZE), &memory),
+            None
+        );
+        assert_eq!(frames.free_frame_count(), 3);
+    }
+
+    #[test]
+    fn test_paging_backend_failure_frees_new_tables() {
+        // Backend contains frames 0..2 only; the third new page table lands at
+        // frame 3 and cannot be zeroed, so map_page must release all allocations.
+        let mut memory = HostPhysicalMemory::new(3 * PAGE_SIZE).expect("small backend");
+        let mut frames = FrameAllocator::<1>::new(8).expect("valid");
+        let root = frames.allocate_phys_frame().unwrap();
+        memory.zero_frame(root).unwrap();
+        assert_eq!(frames.free_frame_count(), 7);
+
+        let result = map_page(
+            root,
+            VirtAddr(HIGH_BASE + 0x1000),
+            PhysAddr(0x100000),
+            PteFlags::kernel_rw(),
+            &mut memory,
+            &mut frames,
+        );
+        assert_eq!(
+            result,
+            Err(PagingError::Backend(MemoryAccessError::OutOfBounds))
+        );
+        assert_eq!(frames.free_frame_count(), 7);
+        assert_eq!(
+            translate_address(root, VirtAddr(HIGH_BASE + 0x1000), &memory),
+            None
+        );
+    }
+
+    #[test]
+    fn test_paging_translates_existing_huge_page_and_rejects_reclamation() {
+        let mut memory = HostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE).expect("backend");
+        let mut frames = FrameAllocator::<1>::new(TEST_FRAMES).expect("valid");
+        let root = frames.allocate_phys_frame().unwrap();
+        let pdpt = frames.allocate_phys_frame().unwrap();
+        let pd = frames.allocate_phys_frame().unwrap();
+        memory.zero_frame(root).unwrap();
+        memory.zero_frame(pdpt).unwrap();
+        memory.zero_frame(pd).unwrap();
+
+        // Build a minimal existing 2 MiB huge-page entry using production PTE types.
+        memory
+            .write_pte(
+                root,
+                pml4_index(HIGH_BASE),
+                Pte::from_phys(pdpt, PteFlags::present_only()).unwrap(),
+            )
+            .unwrap();
+        memory
+            .write_pte(
+                pdpt,
+                pdpt_index(HIGH_BASE),
+                Pte::from_phys(pd, PteFlags::present_only()).unwrap(),
+            )
+            .unwrap();
+        let mut huge_flags = PteFlags::present_only();
+        huge_flags.ps = true;
+        huge_flags.nx = true;
+        memory
+            .write_pte(
+                pd,
+                pd_index(HIGH_BASE),
+                Pte::from_phys(PhysAddr(0x20_0000), huge_flags).unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            translate_address(root, VirtAddr(HIGH_BASE + 0x1234), &memory),
+            Some(PhysAddr(0x201234))
+        );
+        // Mapping/unmapping algorithms are 4 KiB-only and must not corrupt huge pages.
+        let result = map_page(
+            root,
+            VirtAddr(HIGH_BASE + 0x3000),
+            PhysAddr(0x3000),
+            PteFlags::kernel_rw(),
+            &mut memory,
+            &mut frames,
+        );
+        assert_eq!(result, Err(PagingError::UnexpectedHugePage));
+        let result = unmap_page(root, VirtAddr(HIGH_BASE + 0x1000), &mut memory, &mut frames);
+        assert_eq!(result, Err(PagingError::UnexpectedHugePage));
+    }
+
+    #[test]
+    fn test_paging_translates_existing_1gib_huge_page() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let pdpt = frames.allocate_phys_frame().unwrap();
+        memory.zero_frame(pdpt).unwrap();
+        memory
+            .write_pte(
+                root,
+                pml4_index(HIGH_BASE),
+                Pte::from_phys(pdpt, PteFlags::present_only()).unwrap(),
+            )
+            .unwrap();
+        let mut huge_flags = PteFlags::present_only();
+        huge_flags.ps = true;
+        huge_flags.nx = true;
+        memory
+            .write_pte(
+                pdpt,
+                pdpt_index(HIGH_BASE),
+                Pte::from_phys(PhysAddr(0x4000_0000), huge_flags).unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            translate_address(root, VirtAddr(HIGH_BASE + 0x1234_5678), &memory),
+            Some(PhysAddr(0x5234_5678))
+        );
+    }
+
+    #[test]
+    fn test_paging_intermediate_entries_are_permissive_for_mixed_leaves() {
+        let (mut memory, mut frames, root) = new_paging_env();
+        let executable_vaddr = VirtAddr(HIGH_BASE + 0x1000);
+        let writable_vaddr = VirtAddr(HIGH_BASE + 0x2000);
+
+        let mut readonly_executable = PteFlags::empty();
+        readonly_executable.present = true;
+        map_page(
+            root,
+            executable_vaddr,
+            PhysAddr(0x10_0000),
+            readonly_executable,
+            &mut memory,
+            &mut frames,
+        )
+        .unwrap();
+        map_page(
+            root,
+            writable_vaddr,
+            PhysAddr(0x20_0000),
+            PteFlags::kernel_rw(),
+            &mut memory,
+            &mut frames,
+        )
+        .unwrap();
+
+        // Intermediate entries must not restrict leaf write/execute permissions.
+        let pml4e = memory.read_pte(root, pml4_index(HIGH_BASE)).unwrap();
+        assert!(pml4e.is_present());
+        assert!(pml4e.is_writable());
+        assert!(pml4e.is_user());
+        assert!(!pml4e.is_nx());
+
+        let pdpt = pml4e.phys_addr();
+        let pdpte = memory.read_pte(pdpt, pdpt_index(HIGH_BASE)).unwrap();
+        assert!(pdpte.is_present());
+        assert!(pdpte.is_writable());
+        assert!(pdpte.is_user());
+        assert!(!pdpte.is_nx());
+
+        let pd = pdpte.phys_addr();
+        let pde = memory.read_pte(pd, pd_index(HIGH_BASE)).unwrap();
+        assert!(pde.is_present());
+        assert!(pde.is_writable());
+        assert!(pde.is_user());
+        assert!(!pde.is_nx());
+
+        let pt = pde.phys_addr();
+        let first_leaf = memory.read_pte(pt, pt_index(executable_vaddr.0)).unwrap();
+        assert!(first_leaf.is_present());
+        assert!(!first_leaf.is_writable());
+        assert!(!first_leaf.is_nx());
+
+        let second_leaf = memory.read_pte(pt, pt_index(writable_vaddr.0)).unwrap();
+        assert!(second_leaf.is_present());
+        assert!(second_leaf.is_writable());
+        assert!(second_leaf.is_nx());
+
+        assert_eq!(
+            translate_address(root, executable_vaddr, &memory),
+            Some(PhysAddr(0x10_0000))
+        );
+        assert_eq!(
+            translate_address(root, writable_vaddr, &memory),
+            Some(PhysAddr(0x20_0000))
+        );
+
+        unmap_range(
+            root,
+            VirtAddr(HIGH_BASE + 0x1000),
+            2 * PAGE_SIZE,
+            &mut memory,
+            &mut frames,
+        )
+        .unwrap();
+        assert_eq!(frames.free_frame_count(), TEST_FRAMES - 1);
+    }
 }
