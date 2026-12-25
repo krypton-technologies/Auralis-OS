@@ -75,17 +75,25 @@ pub use types::{
     PDPT_SHIFT, PD_IDX_MASK, PD_SHIFT, PML4_IDX_MASK, PML4_SHIFT, PT_IDX_MASK, PT_SHIFT,
 };
 
-/// Limine common magic (first 64-bit word of every request/response).
-pub const LIMINE_COMMON_MAGIC_0: u64 = 0x4b524480bb6aa000;
-/// Limine common magic (second 64-bit word of every request/response).
+/// Authoritative Limine common magic (first 64-bit word of every request/response).
+/// Per Limine v12.12.0 header (`limine-protocol/include/limine.h`).
+pub const LIMINE_COMMON_MAGIC_0: u64 = 0xc7b1dd30df4c8b88;
+/// Authoritative Limine common magic (second 64-bit word of every request/response).
 pub const LIMINE_COMMON_MAGIC_1: u64 = 0x0a82e883a194f07b;
 
 /// Requested Limine base revision (array of three 64-bit values).
-pub const LIMINE_BASE_REVISION: [u64; 3] = [6, 0, 0];
+/// Per Limine v12.12.0: {0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, N}.
+/// The third value is the sub-revision; 0 is used as the base.
+pub const LIMINE_BASE_REVISION: [u64; 3] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 0];
 /// Limine request start delimiter.
-pub const LIMINE_REQUESTS_START_MARKER: [u64; 4] = [0, 0, 0, 0];
+pub const LIMINE_REQUESTS_START_MARKER: [u64; 4] = [
+    0xf6b8f4b39de7d1ae,
+    0xfab91a6940fcb9cf,
+    0x785c6ed015d3e316,
+    0x181e920a7852b9d9,
+];
 /// Limine request end delimiter.
-pub const LIMINE_REQUESTS_END_MARKER: [u64; 2] = [0, 0];
+pub const LIMINE_REQUESTS_END_MARKER: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 
 /// Backwards-compatible alias for the 4 KiB page offset mask.
 pub const PAGE_OFFSET_MASK_LOWER: usize = PAGE_MASK;

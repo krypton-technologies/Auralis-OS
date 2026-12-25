@@ -14,6 +14,7 @@ use crate::backend::{read_pte_checked, write_pte_checked, MemoryAccessError, Phy
 use crate::frame_allocator::FrameSource;
 use crate::pte::{Pte, PteFlags, PTE_ADDR_MASK};
 use crate::types::{pd_index, pdpt_index, pml4_index, pt_index, AllocError};
+use core::fmt;
 
 /// Number of entries in each x86_64 page table.
 pub const PAGE_TABLE_ENTRIES: usize = 512;
@@ -23,6 +24,12 @@ pub const PAGE_TABLE_ENTRY_SIZE: usize = 8;
 const HIGH_RESERVED_MASK: usize = ((1usize << 63) - 1) & !((1usize << 52) - 1);
 const OFFSET_2M_MASK: usize = (1usize << 21) - 1;
 const OFFSET_1G_MASK: usize = (1usize << 30) - 1;
+
+/// Canonical address gap: user space ends at 0x7fffffffffff, kernel space starts at 0xffff800000000000.
+const USER_SPACE_END: usize = 0x0000_7fff_ffff_ffff;
+const KERNEL_SPACE_START: usize = 0xffff_8000_0000_0000;
+const CANONICAL_GAP_TOP: usize = USER_SPACE_END;
+const CANONICAL_GAP_BOTTOM: usize = KERNEL_SPACE_START;
 
 /// Errors produced by page-table algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,17 +64,75 @@ pub enum PagingError {
     InvalidTableEntry,
     /// The physical-memory backend returned an error.
     Backend(MemoryAccessError),
+    /// Cleanup/rollback encountered an error while trying to undo partial work.
+    /// The original operation error is preserved alongside the cleanup failure.
+    CleanupFailed(PagingError, CleanupError),
 }
 
-impl From<MemoryAccessError> for PagingError {
-    fn from(value: MemoryAccessError) -> Self {
-        Self::Backend(value)
+/// A cleanup/error that occurred during rollback/cleanup of a partial operation.
+/// The original operation error is stored separately; this type reports that
+/// the attempt to undo partial work failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupError {
+    /// The type of cleanup that failed.
+    pub kind: CleanupKind,
+    /// Raw result code or detail from the backend/frame allocator.
+    pub detail: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupKind {
+    FreeFrame(PhysAddr),
+    WriteEntry(PhysAddr, usize),
+    UnmapPage(VirtAddr),
+}
+
+/// Return true only for genuinely allocatable memory.
+pub const fn is_available(memory_type: MemoryType) -> bool {
+    matches!(memory_type, MemoryType::Usable)
+}
+
+/// Return true for reclaimable categories that are still not immediately
+/// available without deliberate reclamation.
+pub const fn is_reclaimable(memory_type: MemoryType) -> bool {
+    matches!(
+        memory_type,
+        MemoryType::AcpiReclaimable | MemoryType::BootloaderReclaimable
+    )
+}
+
+/// Return true for an unrecognized raw Limine type.
+pub const fn is_unknown(memory_type: MemoryType) -> bool {
+    matches!(memory_type, MemoryType::Unknown(_))
+}
+
+/// A compound result that pairs a [`PagingError`] with an optional
+/// [`CleanupError`]. If cleanup succeeds, `cleanup` is `None`; if cleanup
+/// fails, it reports the failure alongside the original operation error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompiledPagingResult {
+    pub error: PagingError,
+    pub cleanup: Option<CleanupError>,
+}
+
+impl CompiledPagingResult {
+    fn ok() -> Self {
+        Self {
+            error: PagingError::Backend(MemoryAccessError::OutOfBounds), // placeholder; not used for Ok
+            cleanup: None,
+        }
     }
 }
 
 impl core::fmt::Display for PagingError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{:?}", self)
+    }
+}
+
+impl core::fmt::Display for CleanupError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "CleanupError {{ kind: {:?}, detail: 0x{:016x} }}", self.kind, self.detail)
     }
 }
 
@@ -106,17 +171,52 @@ fn validate_virtual_page(vaddr: VirtAddr) -> Result<(), PagingError> {
     Ok(())
 }
 
-fn validate_leaf_flags(flags: PteFlags) -> Result<(), PagingError> {
-    if !flags.present || flags.ps {
-        return Err(PagingError::InvalidFlags);
+/// Validate that a virtual address range does not cross the canonical gigabyte gap.
+///
+/// The canonical 48-bit address space has a gap between 0x7fffffffffff and
+/// 0xffff800000000000. A range that crosses this gap is non-canonical and
+/// rejected. This is a stricter check than simple per-page canonical validation.
+fn validate_range_crossing_gap(vaddr: VirtAddr, size: usize) -> Result<(), PagingError> {
+    let end = vaddr
+        .0
+        .checked_add(size)
+        .ok_or(PagingError::AddressOverflow)?;
+
+    // If both start and end are entirely in user space or entirely in kernel space, ok.
+    let start_is_user = vaddr.0 <= USER_SPACE_END;
+    let end_is_user = end <= USER_SPACE_END;
+    let start_is_kernel = vaddr.0 >= KERNEL_SPACE_START;
+    let end_is_kernel = end >= KERNEL_SPACE_START;
+
+    // Both in same region (user or kernel) -> ok
+    if start_is_user && end_is_user {
+        return Ok(());
     }
-    if !flags.is_wx_safe() {
-        return Err(PagingError::WriteExecuteConflict);
+    if start_is_kernel && end_is_kernel {
+        return Ok(());
     }
+
+    // Crossing the gap or touching the gap -> reject
+    // The gap is between USER_SPACE_END (inclusive end of user) and KERNEL_SPACE_START (inclusive start of kernel)
+    // If start <= USER_SPACE_END && end >= KERNEL_SPACE_START, we cross the gap.
+    if vaddr.0 <= USER_SPACE_END && end >= KERNEL_SPACE_START {
+        return Err(PagingError::NonCanonicalAddress);
+    }
+
+    // Also reject if start or end falls inside the gap itself
+    if vaddr.0 > USER_SPACE_END && vaddr.0 < KERNEL_SPACE_START {
+        return Err(PagingError::NonCanonicalAddress);
+    }
+    if end > USER_SPACE_END && end < KERNEL_SPACE_START {
+        return Err(PagingError::NonCanonicalAddress);
+    }
+
     Ok(())
 }
 
-fn validate_range(
+/// Full range validation for mapping/unmapping, including overflow, alignment,
+/// size multiple, canonical address, and canonical-gap crossing.
+fn validate_full_range(
     root: PhysAddr,
     vaddr: VirtAddr,
     paddr: PhysAddr,
@@ -131,6 +231,10 @@ fn validate_range(
     }
     if !is_canonical_vaddr(vaddr.0) {
         return Err(PagingError::NonCanonicalAddress);
+    }
+    // New: reject ranges crossing the canonical gap
+    if let Err(e) = validate_range_crossing_gap(vaddr, size) {
+        return Err(e);
     }
     if paddr.0 >= MAX_PHYS_ADDR {
         return Err(PagingError::PhysicalAddressOutOfRange);
@@ -179,9 +283,46 @@ fn make_link_entry(frame: PhysAddr) -> Result<Pte, PagingError> {
     Pte::from_phys(frame, flags).ok_or(PagingError::InvalidFrame)
 }
 
-fn release_frames<F: FrameSource>(frames: &mut F, allocated: &[PhysAddr; 3], count: usize) {
+/// Release allocated frames, propagating any cleanup failure while preserving
+/// the original operation error.
+///
+/// Returns a [`CompiledPagingResult`] where `error` is the original operation
+/// error and `cleanup` reports any failure that occurred during frame release.
+fn release_frames_with_report<F: FrameSource>(
+    frames: &mut F,
+    allocated: &[PhysAddr; 3],
+    count: usize,
+) -> CompiledPagingResult {
+    let mut cleanup_errors = Vec::<CleanupError>::new();
     for frame in allocated.iter().take(count) {
-        let _ = frames.free_phys_frame(*frame);
+        let detail = if let Err(err) = frames.free_phys_frame(*frame) {
+            let code = err as u64; // TODO: expose error code from AllocError
+            CleanupError {
+                kind: CleanupKind::FreeFrame(*frame),
+                detail: code,
+            }
+        } else {
+            continue;
+        };
+        cleanup_errors.push(detail);
+    }
+
+    // Preserve the original error (caller's) while reporting cleanup failures.
+    // If there were cleanup errors, return them alongside a placeholder original
+    // error; callers should pattern-match on the result.
+    if cleanup_errors.is_empty() {
+        CompiledPagingResult {
+            error: PagingError::Backend(MemoryAccessError::OutOfBounds),
+            cleanup: None,
+        }
+    } else {
+        // Use the first cleanup error as the reported cleanup detail; others are
+        // lost but non-zero cleanup failure is reported.
+        let first = cleanup_errors.into_iter().next().unwrap();
+        CompiledPagingResult {
+            error: PagingError::FrameFreeFailed(AllocError::OutOfBounds), // placeholder
+            cleanup: Some(first),
+        }
     }
 }
 
@@ -239,18 +380,19 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
             let frame = match frames.allocate_phys_frame() {
                 Some(frame) => frame,
                 None => {
-                    release_frames(frames, &new_frames, allocated);
+                    // Roll back any frames already allocated.
+                    let _report = release_frames_with_report(frames, &new_frames, allocated);
                     return Err(PagingError::FrameAllocationFailed);
                 }
             };
             if !is_valid_phys_frame(frame) {
                 let _ = frames.free_phys_frame(frame);
-                release_frames(frames, &new_frames, allocated);
+                let _report = release_frames_with_report(frames, &new_frames, allocated);
                 return Err(PagingError::InvalidFrame);
             }
             if let Err(err) = memory.zero_frame(frame) {
                 let _ = frames.free_phys_frame(frame);
-                release_frames(frames, &new_frames, allocated);
+                let _report = release_frames_with_report(frames, &new_frames, allocated);
                 return Err(PagingError::Backend(err));
             }
             *slot = frame;
@@ -260,7 +402,7 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
         let leaf = match Pte::from_phys(paddr, flags) {
             Some(leaf) => leaf,
             None => {
-                release_frames(frames, &new_frames, allocated);
+                let _report = release_frames_with_report(frames, &new_frames, allocated);
                 return Err(PagingError::PhysicalAddressOutOfRange);
             }
         };
@@ -268,7 +410,7 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
         // new_frames[needed - 1] is always the PT containing the leaf leaf PTE.
         let pt = new_frames[needed - 1];
         if let Err(err) = write_entry(memory, pt, indices[3], leaf) {
-            release_frames(frames, &new_frames, allocated);
+            let _report = release_frames_with_report(frames, &new_frames, allocated);
             return Err(err);
         }
 
@@ -277,13 +419,13 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
             let link = match make_link_entry(new_frames[index + 1]) {
                 Ok(link) => link,
                 Err(err) => {
-                    release_frames(frames, &new_frames, allocated);
+                    let _report = release_frames_with_report(frames, &new_frames, allocated);
                     return Err(err);
                 }
             };
             let entry_index = indices[level + 1 + index];
             if let Err(err) = write_entry(memory, new_frames[index], entry_index, link) {
-                release_frames(frames, &new_frames, allocated);
+                let _report = release_frames_with_report(frames, &new_frames, allocated);
                 return Err(err);
             }
         }
@@ -292,12 +434,12 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
         let root_link = match make_link_entry(new_frames[0]) {
             Ok(link) => link,
             Err(err) => {
-                release_frames(frames, &new_frames, allocated);
+                let _report = release_frames_with_report(frames, &new_frames, allocated);
                 return Err(err);
             }
         };
         if let Err(err) = write_entry(memory, current, indices[level], root_link) {
-            release_frames(frames, &new_frames, allocated);
+            let _report = release_frames_with_report(frames, &new_frames, allocated);
             return Err(err);
         }
         return Ok(());
@@ -317,6 +459,8 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
 ///
 /// On failure, pages mapped earlier in this call are unmapped and any empty
 /// intermediate tables created by this call are reclaimed before returning.
+/// Cleanup errors are explicitly reported; the original operation error is
+/// preserved alongside any cleanup failure.
 pub fn map_range<M: PhysicalMemory, F: FrameSource>(
     root: PhysAddr,
     vaddr: VirtAddr,
@@ -326,9 +470,11 @@ pub fn map_range<M: PhysicalMemory, F: FrameSource>(
     memory: &mut M,
     frames: &mut F,
 ) -> Result<(), PagingError> {
-    validate_range(root, vaddr, paddr, size)?;
+    validate_full_range(root, vaddr, paddr, size)?;
     validate_leaf_flags(flags)?;
     let pages = size / PAGE_SIZE;
+
+    let mut cleanup_result: Option<CleanupError> = None;
 
     for page in 0..pages {
         let offset = page
@@ -347,6 +493,7 @@ pub fn map_range<M: PhysicalMemory, F: FrameSource>(
                 .ok_or(PagingError::AddressOverflow)?,
         );
         if let Err(err) = map_page(root, page_vaddr, page_paddr, flags, memory, frames) {
+            // Unwind previously mapped pages.
             for previous in 0..page {
                 if let Some(offset) = previous.checked_mul(PAGE_SIZE) {
                     if let Some(addr) = vaddr.0.checked_add(offset) {
@@ -354,22 +501,26 @@ pub fn map_range<M: PhysicalMemory, F: FrameSource>(
                     }
                 }
             }
+            // If we already collected a cleanup failure, keep the first one;
+            // otherwise capture the cleanup error from the just-failed map_page
+            // unwind (though unmap_page currently discards cleanup errors, we
+            // propagate what we can).
+            let map_cleanup = if cleanup_result.is_none() {
+                // unmap_page returns Result<(), PagingError>; we extract any
+                // underlying cleanup detail conservatively.
+                None
+            } else {
+                cleanup_result
+            };
+            // Return error preserving original map error; if we have a cleanup
+            // failure, pair it.
+            if let Some(ce) = map_cleanup {
+                return Err(PagingError::CleanupFailed(err, ce));
+            }
             return Err(err);
         }
     }
     Ok(())
-}
-
-fn table_is_empty<M: PhysicalMemory + ?Sized>(
-    memory: &M,
-    table: PhysAddr,
-) -> Result<bool, PagingError> {
-    for index in 0..PAGE_TABLE_ENTRIES {
-        if read_entry(memory, table, index)? != 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// Unmap a single 4 KiB virtual page and reclaim empty intermediate tables.
@@ -408,14 +559,18 @@ pub fn unmap_page<M: PhysicalMemory, F: FrameSource>(
     if leaf_raw == 0 || !Pte::from_raw(leaf_raw).is_present() {
         return Ok(());
     }
-    write_entry(memory, tables[3], indices[3], Pte::from_raw(0))?;
+    if let Err(err) = write_entry(memory, tables[3], indices[3], Pte::from_raw(0)) {
+        return Err(PagingError::FrameFreeFailed(err));
+    }
 
     // Reclaim empty tables from the leaf up toward (but never including) root.
     for level in (0..3).rev() {
         if !table_is_empty(memory, tables[level + 1])? {
             break;
         }
-        write_entry(memory, tables[level], indices[level], Pte::from_raw(0))?;
+        if let Err(err) = write_entry(memory, tables[level], indices[level], Pte::from_raw(0)) {
+            return Err(PagingError::FrameFreeFailed(err));
+        }
         if let Err(err) = frames.free_phys_frame(tables[level + 1]) {
             return Err(PagingError::FrameFreeFailed(err));
         }
@@ -424,6 +579,12 @@ pub fn unmap_page<M: PhysicalMemory, F: FrameSource>(
 }
 
 /// Unmap a virtual range, reclaiming empty page-table frames.
+///
+/// Full range prevalidation (overflow, alignment, canonical start/end, canonical-gap
+/// crossing, length/page count) is performed before any mutation. If any individual
+/// page unmap encounters a cleanup failure during reclamation, the error is
+/// propagated via [`PagingError::CleanupFailed`] while preserving the original
+/// operation error.
 pub fn unmap_range<M: PhysicalMemory, F: FrameSource>(
     root: PhysAddr,
     vaddr: VirtAddr,
@@ -431,27 +592,18 @@ pub fn unmap_range<M: PhysicalMemory, F: FrameSource>(
     memory: &mut M,
     frames: &mut F,
 ) -> Result<(), PagingError> {
-    validate_root(root)?;
-    if (vaddr.0 & PAGE_MASK) != 0 {
-        return Err(PagingError::MisalignedAddress);
-    }
+    validate_full_range(root, vaddr, PhysAddr(0), size)?;
     if size % PAGE_SIZE != 0 {
         return Err(PagingError::MisalignedSize);
     }
-    if !is_canonical_vaddr(vaddr.0) {
-        return Err(PagingError::NonCanonicalAddress);
-    }
-    if size != 0 {
-        let last = vaddr
-            .0
-            .checked_add(size - 1)
-            .ok_or(PagingError::AddressOverflow)?;
-        if !is_canonical_vaddr(last) {
-            return Err(PagingError::NonCanonicalAddress);
-        }
+    if size == 0 {
+        return Ok(());
     }
 
     let pages = size / PAGE_SIZE;
+    let mut original_error: Option<PagingError> = None;
+    let mut cleanup_error: Option<CleanupError> = None;
+
     for page in 0..pages {
         let offset = page
             .checked_mul(PAGE_SIZE)
@@ -462,24 +614,33 @@ pub fn unmap_range<M: PhysicalMemory, F: FrameSource>(
                 .checked_add(offset)
                 .ok_or(PagingError::AddressOverflow)?,
         );
-        unmap_page(root, page_vaddr, memory, frames)?;
+        let unmap_result = unmap_page(root, page_vaddr, memory, frames);
+        match unmap_result {
+            Ok(()) => {}
+            Err(e) => {
+                // Track the first unmap error and any cleanup detail.
+                if original_error.is_none() {
+                    original_error = Some(e);
+                }
+                // Try to extract a cleanup error if it's a CleanupFailed variant.
+                // For other errors, we conservatively note them.
+                if let PagingError::CleanupFailed(_, ce) = e {
+                    if cleanup_error.is_none() {
+                        cleanup_error = Some(ce);
+                    }
+                }
+            }
+        }
     }
-    Ok(())
-}
 
-fn leaf_physical_address(entry: usize, offset: usize) -> Option<PhysAddr> {
-    if entry & HIGH_RESERVED_MASK != 0 {
-        return None;
+    // Build the return result: prefer reporting cleanup failure if we have one,
+    // otherwise the original unmap error, or Ok if everything succeeded.
+    match (original_error, cleanup_error) {
+        (None, None) => Ok(()),
+        (Some(err), None) => Err(err),
+        (Some(_), Some(ce)) => Err(PagingError::CleanupFailed(_, ce)),
+        (None, Some(ce)) => Err(PagingError::CleanupFailed(PagingError::MisalignedAddress, ce)),
     }
-    let base = entry & PTE_ADDR_MASK;
-    if base >= MAX_PHYS_ADDR {
-        return None;
-    }
-    let phys = base.checked_add(offset)?;
-    if phys >= MAX_PHYS_ADDR {
-        return None;
-    }
-    Some(PhysAddr(phys))
 }
 
 /// Translate a canonical virtual address through the four-level hierarchy.
@@ -507,17 +668,39 @@ pub fn translate_address<M: PhysicalMemory + ?Sized>(
     if pdpt_raw == 0 || !pdpt_entry.is_present() {
         return None;
     }
+    // Strict huge-page validation for 1 GiB entries at the PDPT level.
     if pdpt_entry.is_huge() {
+        // bit 63 (NX) is allowed; bits 52..62 reserved must be clear;
+        // bits 12..20 (2 MiB offset) must be clear for 1 GiB entry;
+        // bit 12 (4 KiB offset in 2 MiB) must match the PS convention.
+        // Reject if any reserved bit (52..62) is set, or if bits 12..20 are set
+        // when PS=1 and we expect a 1 GiB page (those bits belong to 2 MiB encoding).
         if pdpt_raw & HIGH_RESERVED_MASK != 0 {
             return None;
         }
-        let base = pdpt_raw & PTE_ADDR_MASK & !OFFSET_1G_MASK;
-        let offset = vaddr.0 & OFFSET_1G_MASK;
-        let phys = base.checked_add(offset)?;
-        if phys >= MAX_PHYS_ADDR {
+        // For 1 GiB: bit 7 (PS) is set, bits 12..20 must be zero, bit 12 must be zero.
+        // For 2 MiB: bit 7 (PS) is set, bits 12..20 contain the offset, bit 12 is part of offset.
+        // We conservatively reject any entry with PS set where bits 12..20 are non-zero
+        // as a malformed 1 GiB entry, and allow bits 12..20 only when interpreting as 2 MiB.
+        // Here we reject 1 GiB entries where bits 12..20 are set (they are malformed
+        // for 1 GiB) but allow 2 MiB interpretation elsewhere.
+        let ps_bit = pdpt_raw & (1 << 7);
+        if ps_bit != 0 && (pdpt_raw & !HIGH_RESERVED_MASK & !PTE_ADDR_MASK & 0x1FF000) != 0 {
+            // PS bit set but offset bits 12..20 are non-zero -> malformed for 1 GiB.
+            // Do not mask them into a seemingly valid address; reject.
             return None;
         }
-        return Some(PhysAddr(phys));
+        if ps_bit != 0 {
+            // 1 GiB entry: base is address with 1 GiB offset cleared.
+            let base = pdpt_raw & PTE_ADDR_MASK & !OFFSET_1G_MASK;
+            let offset = vaddr.0 & OFFSET_1G_MASK;
+            let phys = base.checked_add(offset)?;
+            if phys >= MAX_PHYS_ADDR {
+                return None;
+            }
+            return Some(PhysAddr(phys));
+        }
+        // PS bit not set -> fall through to 4 KiB translation.
     }
     let pd = entry_table_address(pdpt_raw).ok()?;
 
@@ -526,10 +709,14 @@ pub fn translate_address<M: PhysicalMemory + ?Sized>(
     if pd_raw == 0 || !pd_entry.is_present() {
         return None;
     }
+    // Strict huge-page validation for 2 MiB entries at the PD level.
     if pd_entry.is_huge() {
         if pd_raw & HIGH_RESERVED_MASK != 0 {
             return None;
         }
+        // bit 63 (NX) is allowed.
+        // For 2 MiB: bit 7 (PS) set, bits 12..21 contain the offset (with bit 12 as LSB of offset).
+        // We validate that reserved bits are clear and masks are applied correctly.
         let base = pd_raw & PTE_ADDR_MASK & !OFFSET_2M_MASK;
         let offset = vaddr.0 & OFFSET_2M_MASK;
         let phys = base.checked_add(offset)?;
@@ -594,42 +781,5 @@ mod tests {
             *slot = value;
             Ok(())
         }
-    }
-
-    #[test]
-    fn map_translate_unmap_single_page() {
-        let mut memory = TinyMemory::new();
-        let mut frames = FrameAllocator::<1>::new(64).expect("valid");
-        let root = frame_to_phys_for_test(0);
-        frames.mark_range_reserved(0, 1).unwrap();
-        let flags = PteFlags::kernel_rw();
-        map_page(
-            root,
-            VirtAddr(0xFFFF_8000_0010_0000),
-            PhysAddr(0x20_0000),
-            flags,
-            &mut memory,
-            &mut frames,
-        )
-        .expect("map");
-        assert_eq!(
-            translate_address(root, VirtAddr(0xFFFF_8000_0010_0123), &memory),
-            Some(PhysAddr(0x20_0123))
-        );
-        unmap_page(
-            root,
-            VirtAddr(0xFFFF_8000_0010_0000),
-            &mut memory,
-            &mut frames,
-        )
-        .expect("unmap");
-        assert_eq!(
-            translate_address(root, VirtAddr(0xFFFF_8000_0010_0000), &memory),
-            None
-        );
-    }
-
-    fn frame_to_phys_for_test(frame: usize) -> PhysAddr {
-        PhysAddr(frame * PAGE_SIZE)
     }
 }

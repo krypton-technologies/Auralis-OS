@@ -118,35 +118,173 @@ impl core::fmt::Display for AllocError {
     }
 }
 
+/// Authoritative Limine `LIMINE_MEMMAP_USABLE` value.
+pub const LIMINE_MEMMAP_USABLE: u64 = 0;
+/// Authoritative Limine `LIMINE_MEMMAP_RESERVED` value.
+pub const LIMINE_MEMMAP_RESERVED: u64 = 1;
+/// Authoritative Limine `LIMINE_MEMMAP_ACPI_RECLAIMABLE` value.
+pub const LIMINE_MEMMAP_ACPI_RECLAIMABLE: u64 = 2;
+/// Authoritative Limine `LIMINE_MEMMAP_ACPI_NVS` value.
+pub const LIMINE_MEMMAP_ACPI_NVS: u64 = 3;
+/// Authoritative Limine `LIMINE_MEMMAP_BAD_MEMORY` value.
+pub const LIMINE_MEMMAP_BAD_MEMORY: u64 = 4;
+/// Authoritative Limine `LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE` value.
+pub const LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
+/// Authoritative Limine `LIMINE_MEMMAP_EXECUTABLE_AND_MODULES` value.
+pub const LIMINE_MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
+/// Authoritative Limine `LIMINE_MEMMAP_FRAMEBUFFER` value.
+pub const LIMINE_MEMMAP_FRAMEBUFFER: u64 = 7;
+/// Authoritative Limine `LIMINE_MEMMAP_RESERVED_MAPPED` value.
+pub const LIMINE_MEMMAP_RESERVED_MAPPED: u64 = 8;
+
 /// Physical memory region types from the Limine memory map.
+///
+/// Discriminants follow `limine.h` from Limine v12.12.0
+/// (`build/tools/limine-v12.12.0/limine-12.12.0/limine-protocol/include/limine.h`).
+/// The protocol stores the type as a `uint64_t`; any value outside the
+/// documented constants is preserved as [`MemoryType::Unknown`] instead of
+/// being truncated or mapped to a known type.
+///
+/// Only [`MemoryType::Usable`] is immediately allocatable. Reclaimable
+/// categories (`AcpiReclaimable`, `BootloaderReclaimable`) remain permanently
+/// reserved until a deliberate reclamation mechanism exists; `ReservedMapped`
+/// describes reserved memory that the bootloader has already mapped, not free
+/// RAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
 pub enum MemoryType {
-    /// Memory available for general allocation.
-    Available = 0,
-    /// Memory reclaimable from the bootloader.
-    BootloaderReclaimable = 1,
-    /// Memory occupied by the kernel image.
-    KernelImage = 2,
-    /// ACPI reclaimed memory.
-    ACPI = 3,
-    /// Device / MMIO memory.
-    DeviceMemory = 4,
-    /// Framebuffer memory.
-    Framebuffer = 5,
-    /// APIC memory.
-    APIC = 6,
-    /// Initial ramdisk memory.
-    Initrd = 7,
-    /// Bootloader configuration table memory.
-    ConfigurationTable = 8,
-    /// Number of memory types.
-    Count = 9,
+    /// `LIMINE_MEMMAP_USABLE` (0): physical memory available for allocation.
+    Usable,
+    /// `LIMINE_MEMMAP_RESERVED` (1): reserved memory that must not be used.
+    Reserved,
+    /// `LIMINE_MEMMAP_ACPI_RECLAIMABLE` (2): ACPI reclaimable memory.
+    /// Kept reserved until deliberate reclamation exists.
+    AcpiReclaimable,
+    /// `LIMINE_MEMMAP_ACPI_NVS` (3): ACPI non-volatile storage memory.
+    AcpiNvs,
+    /// `LIMINE_MEMMAP_BAD_MEMORY` (4): unusable/bad physical memory.
+    BadMemory,
+    /// `LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE` (5): bootloader-reclaimable
+    /// memory. Kept reserved until deliberate reclamation exists.
+    BootloaderReclaimable,
+    /// `LIMINE_MEMMAP_EXECUTABLE_AND_MODULES` (6): executable and loaded
+    /// module memory, including the kernel image.
+    ExecutableAndModules,
+    /// `LIMINE_MEMMAP_FRAMEBUFFER` (7): framebuffer memory.
+    Framebuffer,
+    /// `LIMINE_MEMMAP_RESERVED_MAPPED` (8): reserved memory already mapped by
+    /// the bootloader; not available RAM.
+    ReservedMapped,
+    /// An unknown/future raw Limine type value, preserved verbatim.
+    Unknown(u64),
 }
 
 impl MemoryType {
-    /// Return true only for genuinely allocatable memory.
+    /// Decode a raw Limine memory-map type (`limine_memmap_entry.type`).
+    ///
+    /// Unknown values are preserved in [`MemoryType::Unknown`] and are never
+    /// treated as allocatable memory.
+    pub const fn from_raw(raw: u64) -> Self {
+        match raw {
+            LIMINE_MEMMAP_USABLE => Self::Usable,
+            LIMINE_MEMMAP_RESERVED => Self::Reserved,
+            LIMINE_MEMMAP_ACPI_RECLAIMABLE => Self::AcpiReclaimable,
+            LIMINE_MEMMAP_ACPI_NVS => Self::AcpiNvs,
+            LIMINE_MEMMAP_BAD_MEMORY => Self::BadMemory,
+            LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE => Self::BootloaderReclaimable,
+            LIMINE_MEMMAP_EXECUTABLE_AND_MODULES => Self::ExecutableAndModules,
+            LIMINE_MEMMAP_FRAMEBUFFER => Self::Framebuffer,
+            LIMINE_MEMMAP_RESERVED_MAPPED => Self::ReservedMapped,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Alias for [`MemoryType::from_raw`] emphasizing the Limine ABI source.
+    pub const fn from_limine_raw(raw: u64) -> Self {
+        Self::from_raw(raw)
+    }
+
+    /// Encode this type back to its raw Limine value.
+    ///
+    /// Known variants map to their documented discriminant; `Unknown(raw)`
+    /// returns the preserved raw value.
+    pub const fn to_raw(self) -> u64 {
+        match self {
+            Self::Usable => LIMINE_MEMMAP_USABLE,
+            Self::Reserved => LIMINE_MEMMAP_RESERVED,
+            Self::AcpiReclaimable => LIMINE_MEMMAP_ACPI_RECLAIMABLE,
+            Self::AcpiNvs => LIMINE_MEMMAP_ACPI_NVS,
+            Self::BadMemory => LIMINE_MEMMAP_BAD_MEMORY,
+            Self::BootloaderReclaimable => LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE,
+            Self::ExecutableAndModules => LIMINE_MEMMAP_EXECUTABLE_AND_MODULES,
+            Self::Framebuffer => LIMINE_MEMMAP_FRAMEBUFFER,
+            Self::ReservedMapped => LIMINE_MEMMAP_RESERVED_MAPPED,
+            Self::Unknown(raw) => raw,
+        }
+    }
+
+    /// Return true only for genuinely available/allocatable RAM.
+    ///
+    /// Reserved, ACPI, bootloader-reclaimable, bad, executable/module,
+    /// framebuffer, reserved-mapped, and unknown types all return `false`.
+    /// Reclaimable types are deliberately kept unavailable until an explicit
+    /// reclamation mechanism exists.
     pub const fn is_available(self) -> bool {
-        matches!(self, Self::Available)
+        matches!(self, Self::Usable)
+    }
+
+    /// Return true for reclaimable categories that are still not immediately
+    /// available without deliberate reclamation.
+    pub const fn is_reclaimable(self) -> bool {
+        matches!(self, Self::AcpiReclaimable | Self::BootloaderReclaimable)
+    }
+
+    /// Return true for an unrecognized raw Limine type.
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_type_matches_authoritative_limine_discriminants() {
+        let expected = [
+            (0, MemoryType::Usable),
+            (1, MemoryType::Reserved),
+            (2, MemoryType::AcpiReclaimable),
+            (3, MemoryType::AcpiNvs),
+            (4, MemoryType::BadMemory),
+            (5, MemoryType::BootloaderReclaimable),
+            (6, MemoryType::ExecutableAndModules),
+            (7, MemoryType::Framebuffer),
+            (8, MemoryType::ReservedMapped),
+        ];
+        for (raw, ty) in expected {
+            assert_eq!(MemoryType::from_raw(raw), ty);
+            assert_eq!(MemoryType::from_limine_raw(raw), ty);
+            assert_eq!(ty.to_raw(), raw);
+        }
+        for raw in 1..=8u64 {
+            assert!(!MemoryType::from_raw(raw).is_available());
+        }
+        assert!(MemoryType::from_raw(0).is_available());
+        assert!(MemoryType::AcpiReclaimable.is_reclaimable());
+        assert!(MemoryType::BootloaderReclaimable.is_reclaimable());
+        assert!(!MemoryType::AcpiReclaimable.is_available());
+        assert!(!MemoryType::BootloaderReclaimable.is_available());
+    }
+
+    #[test]
+    fn memory_type_preserves_unknown_values_and_never_marks_them_available() {
+        for raw in [9u64, 10, 42, 0xFFFF_FFFF, u32::MAX as u64, u64::MAX] {
+            let ty = MemoryType::from_raw(raw);
+            assert_eq!(ty, MemoryType::Unknown(raw));
+            assert!(ty.is_unknown());
+            assert!(!ty.is_available());
+            assert!(!ty.is_reclaimable());
+            assert_eq!(ty.to_raw(), raw);
+        }
     }
 }
