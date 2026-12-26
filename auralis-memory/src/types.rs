@@ -213,7 +213,10 @@ impl MemoryType {
     /// Encode this type back to its raw Limine value.
     ///
     /// Known variants map to their documented discriminant; `Unknown(raw)`
-    /// returns the preserved raw value.
+    /// returns the preserved raw value. `Available` maps to the same discriminant
+    /// as `Usable` (0), since it is an alias for allocatable memory.
+    /// `DeviceMemory` has no standard Limine discriminant; it returns the
+    /// preserved raw value (treated as `Unknown` when coming from the protocol).
     pub const fn to_raw(self) -> u64 {
         match self {
             Self::Usable => LIMINE_MEMMAP_USABLE,
@@ -225,6 +228,8 @@ impl MemoryType {
             Self::ExecutableAndModules => LIMINE_MEMMAP_EXECUTABLE_AND_MODULES,
             Self::Framebuffer => LIMINE_MEMMAP_FRAMEBUFFER,
             Self::ReservedMapped => LIMINE_MEMMAP_RESERVED_MAPPED,
+            Self::Available => LIMINE_MEMMAP_USABLE, // alias for Usable
+            Self::DeviceMemory => Self::Unknown(0).to_raw(), // no standard discriminant
             Self::Unknown(raw) => raw,
         }
     }
