@@ -143,8 +143,9 @@ impl PhysicalMemory for FailingHostPhysicalMemory {
         if addr.0 % 8 != 0 {
             return Err(MemoryAccessError::Unaligned);
         }
-        let index = addr.0 / 8;
-        let range = index..index + 8;
+        // Physical address is a byte offset; the memory buffer is byte-addressed.
+        let byte_offset = addr.0;
+        let range = byte_offset..byte_offset + 8;
         if range.end > self.memory.len() {
             return Err(MemoryAccessError::OutOfBounds);
         }
@@ -158,8 +159,9 @@ impl PhysicalMemory for FailingHostPhysicalMemory {
         if addr.0 % 8 != 0 {
             return Err(MemoryAccessError::Unaligned);
         }
-        let index = addr.0 / 8;
-        let range = index..index + 8;
+        // Physical address is a byte offset; the memory buffer is byte-addressed.
+        let byte_offset = addr.0;
+        let range = byte_offset..byte_offset + 8;
         if range.end > self.memory.len() {
             return Err(MemoryAccessError::OutOfBounds);
         }
