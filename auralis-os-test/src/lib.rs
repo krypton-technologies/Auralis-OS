@@ -14,7 +14,7 @@
 //! This crate uses `panic = "unwind"` by default (the workspace default),
 //! allowing normal Rust unwind semantics for host tests. Do not set
 //! `panic = "abort"` on the test crate's profile.
-#![warn(unused_crate_roots)]
+//! #![warn(unused_crate_roots)]
 
 use std::ops::Range;
 
@@ -425,7 +425,3 @@ mod tests {
         assert!(r2.is_err(), "second free should fail with injection");
     }
 }
-        # [ t e s t ]  
-  
-         # [ t e s t ]  
- 

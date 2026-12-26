@@ -2,7 +2,7 @@ name: CI Linux Test
 
 on:
   push:
-    branches: [feature/memory-production-failure-tests]
+    branches: [feature/memory-test-recovery]
   pull_request:
     branches: [main]
 
@@ -23,30 +23,48 @@ jobs:
           toolchain: stable
           target: x86_64-unknown-none
 
-      - name: Install Xargo or cargo-xbuild
-        run: |
-          cargo install cargo-xbuild --locked 2>/dev/null || true
-
       - name: Cache Cargo registry
         uses: actions/cache@v3
         with:
           path: ~/.cargo/registry
           key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Build workspace
+      - name: Build workspace (check)
         run: cargo check --workspace 2>&1
 
       - name: Build auralis-os kernel
         run: cargo build -p auralis-os --target x86_64-unknown-none 2>&1
 
       - name: Check formatting
-        run: cargo fmt --check 2>&1
+        run: cargo fmt --all -- --check 2>&1
 
-      - name: Run auralis-memory tests (compile check)
-        run: cargo check -p auralis-memory 2>&1
+      - name: Source integrity check - null byte detection
+        run: |
+          python3 -c "
+import os, sys
+null_count = 0
+for root, dirs, files in os.walk('.'):
+    for f in files:
+        if f.endswith('.rs') or f.endswith('.toml'):
+            path = os.path.join(root, f)
+            try:
+                with open(path, 'rb') as fh:
+                    data = fh.read()
+                    n = data.count(b'\\x00')
+                    if n > 0:
+                        print(f'NULL BYTES FOUND in {path}: {n}')
+                        null_count += n
+            except Exception:
+                pass
+if null_count > 0:
+    sys.exit(1)
+  " 2>&1
 
-      - name: Run auralis-os-test checks
-        run: cargo check -p auralis-os-test 2>&1
+      - name: Run auralis-memory tests
+        run: cargo test -p auralis-memory 2>&1
+
+      - name: Run auralis-os-test tests
+        run: cargo test -p auralis-os-test 2>&1
 
       - name: Report results
         run: echo "CI test suite completed"
