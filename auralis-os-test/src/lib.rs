@@ -246,7 +246,8 @@ impl auralis_memory::frame_allocator::FrameSource for TestAllocator {
     }
 
     fn free_phys_frame(&mut self, frame: PhysAddr) -> Result<(), auralis_memory::AllocError> {
-        self.free_frame(frame).map_err(|_| auralis_memory::AllocError::OutOfBounds)
+        self.free_frame(frame)
+            .map_err(|_| auralis_memory::AllocError::OutOfBounds)
     }
 }
 
@@ -258,49 +259,64 @@ impl auralis_memory::frame_allocator::FrameSource for TestAllocator {
 mod tests {
     use super::*;
     use auralis_memory::page_table::translate_address;
-    use auralis_memory::VirtAddr;
     use auralis_memory::pte::PteFlags;
+    use auralis_memory::VirtAddr;
 
     #[test]
     fn test_basic_map_and_translate() {
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None).expect("test memory init");
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
         let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        let result = map_page(
+            root,
+            VirtAddr(vaddr),
+            PhysAddr(paddr),
+            PteFlags::kernel_rw(),
+            &mut phys_mem,
+            &mut allocator,
+        );
         assert!(
             result.is_ok(),
             "map_page should succeed: {:?}",
             result.err()
         );
         let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(
-            translated.is_some(),
-            "translate_address should succeed"
-        );
+        assert!(translated.is_some(), "translate_address should succeed");
         let translated_pa = translated.unwrap();
-        assert_eq!(translated_pa, PhysAddr(paddr), "translated phys addr should match");
+        assert_eq!(
+            translated_pa,
+            PhysAddr(paddr),
+            "translated phys addr should match"
+        );
     }
 
     #[test]
     fn test_unaligned_map_fails() {
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None).expect("test memory init");
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
         let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x10001usize; // unaligned
         let paddr = 0x200000usize;
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(
-            result.is_err(),
-            "map_page with unaligned vaddr should fail"
+        let result = map_page(
+            root,
+            VirtAddr(vaddr),
+            PhysAddr(paddr),
+            PteFlags::kernel_rw(),
+            &mut phys_mem,
+            &mut allocator,
         );
+        assert!(result.is_err(), "map_page with unaligned vaddr should fail");
     }
 
     #[test]
     fn test_translate_unmapped_fails() {
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None).expect("test memory init");
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
         let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
         let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
@@ -325,10 +341,7 @@ mod tests {
         };
         let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
         let result = allocator.allocate_frame();
-        assert!(
-            result.is_err(),
-            "first allocate should fail with injection"
-        );
+        assert!(result.is_err(), "first allocate should fail with injection");
     }
 
     #[test]
@@ -347,10 +360,7 @@ mod tests {
         let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
         let frame = allocator.allocate_frame().expect("allocate first");
         let result = allocator.free_frame(frame);
-        assert!(
-            result.is_err(),
-            "first free should fail with injection"
-        );
+        assert!(result.is_err(), "first free should fail with injection");
     }
 
     #[test]
@@ -369,10 +379,7 @@ mod tests {
         let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
         let frame = allocator.allocate_frame().expect("allocate first");
         let result = allocator.zero_frame(frame);
-        assert!(
-            result.is_err(),
-            "first zero should fail with injection"
-        );
+        assert!(result.is_err(), "first zero should fail with injection");
     }
 
     #[test]
@@ -393,15 +400,9 @@ mod tests {
         let frame2 = allocator.allocate_frame().expect("allocate 2nd");
         // First free should succeed
         let r1 = allocator.free_frame(frame1);
-        assert!(
-            r1.is_ok(),
-            "first free should succeed"
-        );
+        assert!(r1.is_ok(), "first free should succeed");
         // Second free should fail
         let r2 = allocator.free_frame(frame2);
-        assert!(
-            r2.is_err(),
-            "second free should fail with injection"
-        );
+        assert!(r2.is_err(), "second free should fail with injection");
     }
 }

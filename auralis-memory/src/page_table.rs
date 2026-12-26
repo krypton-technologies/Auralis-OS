@@ -146,7 +146,11 @@ impl core::fmt::Display for PagingError {
 
 impl core::fmt::Display for CleanupError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "CleanupError {{ kind: {:?}, detail: 0x{:016x} }}", self.kind, self.detail)
+        write!(
+            f,
+            "CleanupError {{ kind: {:?}, detail: 0x{:016x} }}",
+            self.kind, self.detail
+        )
     }
 }
 
@@ -278,16 +282,16 @@ fn validate_full_range(
             .0
             .checked_add(size - 1)
             .ok_or(PagingError::AddressOverflow)?;
-    if !is_canonical_vaddr(last_vaddr) {
-        return Err(PagingError::NonCanonicalAddress);
-    }
-    let end_phys = paddr
-        .0
-        .checked_add(size)
-        .ok_or(PagingError::AddressOverflow)?;
-    if end_phys > MAX_PHYS_ADDR {
-        return Err(PagingError::PhysicalAddressOutOfRange);
-    }
+        if !is_canonical_vaddr(last_vaddr) {
+            return Err(PagingError::NonCanonicalAddress);
+        }
+        let end_phys = paddr
+            .0
+            .checked_add(size)
+            .ok_or(PagingError::AddressOverflow)?;
+        if end_phys > MAX_PHYS_ADDR {
+            return Err(PagingError::PhysicalAddressOutOfRange);
+        }
     }
     Ok(())
 }
