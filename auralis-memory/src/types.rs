@@ -299,4 +299,20 @@ mod tests {
             assert_eq!(ty.to_raw(), raw);
         }
     }
+
+    #[test]
+    fn memory_type_device_memory_not_available_nor_reclaimable() {
+        // DeviceMemory has no standard Limine discriminant; round-trip through
+        // to_raw()/from_raw() loses the DeviceMemory identity (it maps to
+        // Unknown(0) / Usable from the protocol side).
+        let dt = MemoryType::DeviceMemory;
+        assert!(!dt.is_available(), "DeviceMemory should not be available");
+        assert!(!dt.is_reclaimable(), "DeviceMemory should not be reclaimable");
+        assert!(dt.is_unknown(), "DeviceMemory should be unknown from Limine perspective");
+        // to_raw() returns 0 (same as Usable), but from_raw(0) gives Usable,
+        // demonstrating the one-way nature of the DeviceMemory discriminant.
+        assert_eq!(dt.to_raw(), 0, "DeviceMemory.to_raw() returns 0");
+        let rt = MemoryType::from_raw(0);
+        assert_eq!(rt, MemoryType::Usable, "from_raw(0) gives Usable, not DeviceMemory");
+    }
 }
