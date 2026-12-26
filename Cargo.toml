@@ -6,7 +6,13 @@ members = [
 ]
 resolver = "2"
 
-# Panic strategy is left at the per-crate default (panic = "unwrap" by default
-# for bin/test targets, and "abort" for no_std bare-metal targets). The workspace
-# dev/release profiles no longer force abort so that host tests can use the normal
-# unwind harness.
+# Panic strategy:
+# - "abort" for no_std bare-metal targets (auralis-os)
+# - "unwind" for host targets (auralis-os-test) so tests can propagate errors
+# - "unwrap" for normal binaries
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

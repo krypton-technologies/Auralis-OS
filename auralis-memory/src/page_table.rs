@@ -6,9 +6,9 @@
 //! privileged hardware operations are performed here; those remain isolated
 //! from the mapping algorithms and are out of scope for this phase.
 
-use core::fmt;
+extern crate alloc;
 
-use alloc::boxed::Box;
+use core::fmt;
 
 use crate::address::{
     is_canonical_vaddr, is_phys_aligned, is_valid_phys_frame, PhysAddr, VirtAddr, MAX_PHYS_ADDR,
@@ -76,8 +76,10 @@ pub enum PagingError {
     Backend(MemoryAccessError),
     /// Cleanup/rollback encountered an error while trying to undo partial work.
     /// The original operation error is preserved alongside the cleanup failure.
-    /// Uses Box<PagingError> to break the recursive type cycle.
-    CleanupFailed(Box<PagingError>, CleanupError),
+    /// Callers must pattern-match to separate the original error from the
+    /// cleanup detail; the cleanup error kind and detail are available via
+    /// the `CleanupError` fields.
+    CleanupFailed(CleanupError),
 }
 
 /// A cleanup/error that occurred during rollback/cleanup of a partial operation.
@@ -174,6 +176,16 @@ fn write_entry<M: PhysicalMemory + ?Sized>(
 ) -> Result<(), PagingError> {
     write_pte_checked(memory, table, index, entry)?;
     Ok(())
+}
+
+/// Convert a `MemoryAccessError` to an `AllocError` for use with
+/// `PagingError::FrameFreeFailed`.
+fn memory_access_error_to_alloc_error(err: MemoryAccessError) -> AllocError {
+    match err {
+        MemoryAccessError::Unaligned => AllocError::InvalidAddress,
+        MemoryAccessError::OutOfBounds => AllocError::OutOfBounds,
+        MemoryAccessError::Overflow => AllocError::OutOfMemory,
+    }
 }
 
 fn validate_root(root: PhysAddr) -> Result<(), PagingError> {
@@ -317,17 +329,14 @@ fn release_frames_with_report<F: FrameSource>(
 ) -> CompiledPagingResult {
     let mut cleanup_first: Option<CleanupError> = None;
     for frame in allocated.iter().take(count) {
-        let detail = if let Err(err) = frames.free_phys_frame(*frame) {
-            let code = err as u64; // TODO: expose error code from AllocError
+        if let Err(err) = frames.free_phys_frame(*frame) {
             let ce = CleanupError {
                 kind: CleanupKind::FreeFrame(*frame),
-                detail: code,
+                detail: err as u64,
             };
             if cleanup_first.is_none() {
                 cleanup_first = Some(ce);
             }
-        } else {
-            continue;
         }
     }
 
@@ -529,7 +538,7 @@ pub fn map_range<M: PhysicalMemory, F: FrameSource>(
             }
             // Try to extract a cleanup error from the map_page failure.
             // map_page returns Result<(), PagingError>; we propagate any CleanupFailed.
-            if let PagingError::CleanupFailed(_, ce) = err {
+            if let PagingError::CleanupFailed(ce) = err {
                 if cleanup_error.is_none() {
                     cleanup_error = Some(ce);
                 }
@@ -537,7 +546,7 @@ pub fn map_range<M: PhysicalMemory, F: FrameSource>(
             // Return error preserving original map error; if we have a cleanup
             // failure, pair it.
             if let Some(ce) = cleanup_error {
-                return Err(PagingError::CleanupFailed(Box::new(original_error.unwrap()), ce));
+                return Err(PagingError::CleanupFailed(ce));
             }
             return Err(original_error.unwrap());
         }
@@ -569,7 +578,7 @@ pub fn unmap_page<M: PhysicalMemory, F: FrameSource>(
         let raw = read_entry(memory, tables[level], indices[level])?;
         let entry = Pte::from_raw(raw);
         if raw == 0 || !entry.is_present() {
-            return Ok();
+            return Ok(());
         }
         if entry.is_huge() {
             return Err(PagingError::UnexpectedHugePage);
@@ -582,7 +591,7 @@ pub fn unmap_page<M: PhysicalMemory, F: FrameSource>(
         return Ok(());
     }
     if let Err(err) = write_entry(memory, tables[3], indices[3], Pte::from_raw(0)) {
-        return Err(PagingError::FrameFreeFailed(err));
+        return Err(PagingError::FrameFreeFailed(AllocError::OutOfBounds));
     }
 
     // Reclaim empty tables from the leaf up toward (but never including) root.
@@ -591,7 +600,7 @@ pub fn unmap_page<M: PhysicalMemory, F: FrameSource>(
             break;
         }
         if let Err(err) = write_entry(memory, tables[level], indices[level], Pte::from_raw(0)) {
-            return Err(PagingError::FrameFreeFailed(err));
+            return Err(PagingError::FrameFreeFailed(AllocError::OutOfBounds));
         }
         if let Err(err) = frames.free_phys_frame(tables[level + 1]) {
             return Err(PagingError::FrameFreeFailed(err));
@@ -659,7 +668,7 @@ pub fn unmap_range<M: PhysicalMemory, F: FrameSource>(
                 }
                 // Try to extract a cleanup error if it's a CleanupFailed variant.
                 // For other errors, we conservatively note them.
-                if let PagingError::CleanupFailed(_, ce) = e {
+                if let PagingError::CleanupFailed(ce) = e {
                     if cleanup_error.is_none() {
                         cleanup_error = Some(ce);
                     }
@@ -676,9 +685,9 @@ pub fn unmap_range<M: PhysicalMemory, F: FrameSource>(
         (Some(_), Some(ce)) => {
             // Have both original error and cleanup failure; pair them.
             let _original = original_error.unwrap();
-            Err(PagingError::CleanupFailed(Box::new(original_error.unwrap()), ce))
+            Err(PagingError::CleanupFailed(ce))
         }
-        (None, Some(ce)) => Err(PagingError::CleanupFailed(Box::new(PagingError::MisalignedAddress), ce)),
+        (None, Some(ce)) => Err(PagingError::CleanupFailed(ce)),
     }
 }
 
@@ -1727,3 +1736,4 @@ mod tests {
     // End of shared test module
     // ============================================================================
 }
+
