@@ -425,33 +425,42 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
                 Some(frame) => frame,
                 None => {
                     // Roll back any frames already allocated.
-                    let _report = release_frames_with_report(
+                    let report = release_frames_with_report(
                         frames,
                         &new_frames,
                         allocated,
                         PagingError::FrameAllocationFailed,
                     );
+                    if let Some(ce) = report.cleanup {
+                        return Err(PagingError::CleanupFailed(ce));
+                    }
                     return Err(PagingError::FrameAllocationFailed);
                 }
             };
             if !is_valid_phys_frame(frame) {
                 let _ = frames.free_phys_frame(frame);
-                let _report = release_frames_with_report(
+                let report = release_frames_with_report(
                     frames,
                     &new_frames,
                     allocated,
                     PagingError::InvalidFrame,
                 );
+                if let Some(ce) = report.cleanup {
+                    return Err(PagingError::CleanupFailed(ce));
+                }
                 return Err(PagingError::InvalidFrame);
             }
             if let Err(err) = memory.zero_frame(frame) {
                 let _ = frames.free_phys_frame(frame);
-                let _report = release_frames_with_report(
+                let report = release_frames_with_report(
                     frames,
                     &new_frames,
                     allocated,
                     PagingError::Backend(err),
                 );
+                if let Some(ce) = report.cleanup {
+                    return Err(PagingError::CleanupFailed(ce));
+                }
                 return Err(PagingError::Backend(err));
             }
             *slot = frame;
@@ -461,12 +470,15 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
         let leaf = match Pte::from_phys(paddr, flags) {
             Some(leaf) => leaf,
             None => {
-                let _report = release_frames_with_report(
+                let report = release_frames_with_report(
                     frames,
                     &new_frames,
                     allocated,
                     PagingError::PhysicalAddressOutOfRange,
                 );
+                if let Some(ce) = report.cleanup {
+                    return Err(PagingError::CleanupFailed(ce));
+                }
                 return Err(PagingError::PhysicalAddressOutOfRange);
             }
         };
@@ -474,7 +486,10 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
         // new_frames[needed - 1] is always the PT containing the leaf leaf PTE.
         let pt = new_frames[needed - 1];
         if let Err(err) = write_entry(memory, pt, indices[3], leaf) {
-            let _report = release_frames_with_report(frames, &new_frames, allocated, err.clone());
+            let report = release_frames_with_report(frames, &new_frames, allocated, err.clone());
+            if let Some(ce) = report.cleanup {
+                return Err(PagingError::CleanupFailed(ce));
+            }
             return Err(err);
         }
 
@@ -483,8 +498,11 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
             let link = match make_link_entry(new_frames[index + 1]) {
                 Ok(link) => link,
                 Err(err) => {
-                    let _report =
+                    let report =
                         release_frames_with_report(frames, &new_frames, allocated, err.clone());
+                    if let Some(ce) = report.cleanup {
+                        return Err(PagingError::CleanupFailed(ce));
+                    }
                     return Err(err);
                 }
             };
@@ -500,13 +518,20 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
         let root_link = match make_link_entry(new_frames[0]) {
             Ok(link) => link,
             Err(err) => {
-                let _report =
+                let report =
                     release_frames_with_report(frames, &new_frames, allocated, err.clone());
+                if let Some(ce) = report.cleanup {
+                    return Err(PagingError::CleanupFailed(ce));
+                }
                 return Err(err);
             }
         };
         if let Err(err) = write_entry(memory, current, indices[level], root_link) {
-            let _report = release_frames_with_report(frames, &new_frames, allocated, err.clone());
+            let report =
+                release_frames_with_report(frames, &new_frames, allocated, err.clone());
+            if let Some(ce) = report.cleanup {
+                return Err(PagingError::CleanupFailed(ce));
+            }
             return Err(err);
         }
         return Ok(());
@@ -541,8 +566,9 @@ pub fn map_range<M: PhysicalMemory, F: FrameSource>(
     validate_leaf_flags(flags)?;
     let pages = size / PAGE_SIZE;
 
-    let mut original_error: Option<PagingError> = None;
+    let mut map_err: Option<PagingError> = None;
     let mut cleanup_error: Option<CleanupError> = None;
+    let mut rollback_err: Option<PagingError> = None;
 
     for page in 0..pages {
         let offset = page
@@ -561,31 +587,44 @@ pub fn map_range<M: PhysicalMemory, F: FrameSource>(
                 .ok_or(PagingError::AddressOverflow)?,
         );
         if let Err(err) = map_page(root, page_vaddr, page_paddr, flags, memory, frames) {
-            // Unwind previously mapped pages.
+            // Roll back previously mapped pages in range [0..page].
             for previous in 0..page {
                 if let Some(offset) = previous.checked_mul(PAGE_SIZE) {
                     if let Some(addr) = vaddr.0.checked_add(offset) {
-                        let _ = unmap_page(root, VirtAddr(addr), memory, frames);
+                        // Track unmap rollback errors rather than discarding them.
+                        let unmap_result = unmap_page(root, VirtAddr(addr), memory, frames);
+                        if rollback_err.is_none() && unmap_result.is_err() {
+                            rollback_err = Some(unmap_result.clone().err().unwrap());
+                        }
+                        // Track cleanup failures from unmap.
+                        if let Some(PagingError::CleanupFailed(ce)) = unmap_result.err() {
+                            if cleanup_error.is_none() {
+                                cleanup_error = Some(ce);
+                            }
+                        }
                     }
                 }
             }
-            // Track the original error and any cleanup failure.
-            if original_error.is_none() {
-                original_error = Some(err.clone());
+            // Track the map_page error.
+            if map_err.is_none() {
+                map_err = Some(err.clone());
             }
-            // Try to extract a cleanup error from the map_page failure.
-            // map_page returns Result<(), PagingError>; we propagate any CleanupFailed.
             if let PagingError::CleanupFailed(ce) = err {
                 if cleanup_error.is_none() {
                     cleanup_error = Some(ce);
                 }
             }
-            // Return error preserving original map error; if we have a cleanup
-            // failure, pair it.
+            // Choose the best error to return:
+            // 1. Cleanup failure (most informative about partial state)
+            // 2. Rollback failure (pages not properly unmapped)
+            // 3. Original map error
             if let Some(ce) = cleanup_error {
                 return Err(PagingError::CleanupFailed(ce));
             }
-            return Err(original_error.unwrap());
+            if let Some(err) = rollback_err {
+                return Err(err);
+            }
+            return Err(map_err.unwrap());
         }
     }
     Ok(())
@@ -691,7 +730,7 @@ pub fn unmap_range<M: PhysicalMemory, F: FrameSource>(
     }
 
     let pages = size / PAGE_SIZE;
-    let mut original_error: Option<PagingError> = None;
+    let mut first_error: Option<PagingError> = None;
     let mut cleanup_error: Option<CleanupError> = None;
 
     for page in 0..pages {
@@ -705,39 +744,29 @@ pub fn unmap_range<M: PhysicalMemory, F: FrameSource>(
                 .ok_or(PagingError::AddressOverflow)?,
         );
         let unmap_result = unmap_page(root, page_vaddr, memory, frames);
-        match unmap_result {
-            Ok(()) => {}
-            Err(e) => {
-                // Track the first unmap error and any cleanup detail.
-                if original_error.is_none() {
-                    original_error = Some(e.clone());
+        if unmap_result.is_err() {
+            // Track cleanup failures from unmap first (with clone to avoid move).
+            if let PagingError::CleanupFailed(ce) = unmap_result.clone().err().unwrap() {
+                if cleanup_error.is_none() {
+                    cleanup_error = Some(ce);
                 }
-                // Try to extract a cleanup error if it's a CleanupFailed variant.
-                // For other errors, we conservatively note them.
-                if let PagingError::CleanupFailed(ce) = e {
-                    if cleanup_error.is_none() {
-                        cleanup_error = Some(ce);
-                    }
-                }
+            }
+            // Track the first unmap error.
+            if first_error.is_none() {
+                first_error = Some(unmap_result.err().unwrap());
             }
         }
     }
 
     // Build the return result: prefer reporting cleanup failure if we have one,
-    // otherwise the original unmap error, or Ok if everything succeeded.
-    // Build the return result: prefer reporting cleanup failure if we have one,
-    // otherwise the original unmap error, or Ok if everything succeeded.
-    let _ = original_error.clone(); // avoid move
-    match (original_error.clone(), cleanup_error) {
-        (None, None) => Ok(()),
-        (Some(err), None) => Err(err),
-        (Some(_), Some(ce)) => {
-            // Have both original error and cleanup failure; pair them.
-            let _original = original_error.clone().unwrap();
-            Err(PagingError::CleanupFailed(ce))
-        }
-        (None, Some(ce)) => Err(PagingError::CleanupFailed(ce)),
+    // otherwise the first unmap error, or Ok if everything succeeded.
+    if let Some(ce) = cleanup_error {
+        return Err(PagingError::CleanupFailed(ce));
     }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Translate a canonical virtual address through the four-level hierarchy.

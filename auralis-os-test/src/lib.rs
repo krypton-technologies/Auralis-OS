@@ -45,6 +45,9 @@ struct FailureInjector {
     /// Simulate read failure on the Nth read.
     read_failure: bool,
     read_failure_at: usize,
+    /// Simulate write failure on the Nth write.
+    write_failure: bool,
+    write_failure_at: usize,
     /// Simulate free/failure on the Nth free.
     free_failure: bool,
     free_failure_at: usize,
@@ -74,6 +77,8 @@ impl FailingHostPhysicalMemory {
             allocate_failure_at: usize::MAX,
             read_failure: false,
             read_failure_at: usize::MAX,
+            write_failure: false,
+            write_failure_at: usize::MAX,
             free_failure: false,
             free_failure_at: usize::MAX,
             zero_failure: false,
@@ -149,6 +154,11 @@ impl PhysicalMemory for FailingHostPhysicalMemory {
         if range.end > self.memory.len() {
             return Err(MemoryAccessError::OutOfBounds);
         }
+        // Inject read failure if enabled.
+        let counter = self.failure_counter;
+        if self.injector.read_failure && counter >= self.injector.read_failure_at {
+            return Err(MemoryAccessError::OutOfBounds); // reuse error to signal failure
+        }
         let bytes: [u8; 8] = self.memory[range]
             .try_into()
             .map_err(|_| MemoryAccessError::OutOfBounds)?;
@@ -164,6 +174,11 @@ impl PhysicalMemory for FailingHostPhysicalMemory {
         let range = byte_offset..byte_offset + 8;
         if range.end > self.memory.len() {
             return Err(MemoryAccessError::OutOfBounds);
+        }
+        // Inject write failure if enabled.
+        let counter = self.failure_counter;
+        if self.injector.write_failure && counter >= self.injector.write_failure_at {
+            return Err(MemoryAccessError::OutOfBounds); // signal failure
         }
         self.memory[range].copy_from_slice(&value.to_le_bytes());
         Ok(())
@@ -189,6 +204,8 @@ impl TestAllocator {
                 allocate_failure_at: usize::MAX,
                 read_failure: false,
                 read_failure_at: usize::MAX,
+                write_failure: false,
+                write_failure_at: usize::MAX,
                 free_failure: false,
                 free_failure_at: usize::MAX,
                 zero_failure: false,
@@ -408,3 +425,7 @@ mod tests {
         assert!(r2.is_err(), "second free should fail with injection");
     }
 }
+        # [ t e s t ]  
+  
+         # [ t e s t ]  
+ 
