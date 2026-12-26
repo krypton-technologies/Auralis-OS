@@ -5,9 +5,11 @@ edition = "2021"
 
 [profile.dev]
 panic = "abort"
+default-allocator = false
 
 [profile.release]
 panic = "abort"
+default-allocator = false
 
 [[bin]]
 name = "auralis-os-kernel"
