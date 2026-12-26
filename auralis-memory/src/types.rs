@@ -149,10 +149,13 @@ pub const LIMINE_MEMMAP_RESERVED_MAPPED: u64 = 8;
 /// categories (`AcpiReclaimable`, `BootloaderReclaimable`) remain permanently
 /// reserved until a deliberate reclamation mechanism exists; `ReservedMapped`
 /// describes reserved memory that the bootloader has already mapped, not free
-/// RAM.
+/// RAM. `Available` is an alias for `Usable`; `DeviceMemory` describes
+/// memory that is reserved for device use and is not available for general
+/// allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryType {
     /// `LIMINE_MEMMAP_USABLE` (0): physical memory available for allocation.
+    /// Alias: `Available`.
     Usable,
     /// `LIMINE_MEMMAP_RESERVED` (1): reserved memory that must not be used.
     Reserved,
@@ -174,6 +177,10 @@ pub enum MemoryType {
     /// `LIMINE_MEMMAP_RESERVED_MAPPED` (8): reserved memory already mapped by
     /// the bootloader; not available RAM.
     ReservedMapped,
+    /// Alias for `Usable`; physical memory available for allocation.
+    Available,
+    /// Memory reserved for device use, not available for general allocation.
+    DeviceMemory,
     /// An unknown/future raw Limine type value, preserved verbatim.
     Unknown(u64),
 }

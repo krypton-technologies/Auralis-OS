@@ -14,17 +14,21 @@
 //! This crate uses `panic = "unwind"` by default (the workspace default),
 //! allowing normal Rust unwind semantics for host tests. Do not set
 //! `panic = "abort"` on the test crate's profile.
-
 #![warn(unused_crate_roots)]
 
 use std::ops::Range;
 
 use auralis_memory::{
-    address::{is_canonical_vaddr, is_phys_aligned, is_valid_phys_frame, PhysAddr, PAGE_SIZE},
+    address::{is_phys_aligned, PhysAddr},
     backend::{read_pte_checked, write_pte_checked, MemoryAccessError, PhysicalMemory},
     page_table::{is_mapped, map_page, translate_address, unmap_page, unmap_range},
     types::MemoryType,
 };
+
+/// Test constants shared across the test module.
+const TEST_FRAMES: usize = 64;
+const TEST_PAGES: usize = 64;
+const PAGE_SIZE: usize = 4096;
 
 /// A failure-injecting backend that can simulate various failure modes for
 /// stress-testing the `auralis-memory` paging and allocator algorithms.
@@ -52,7 +56,6 @@ struct FailureInjector {
 }
 
 /// Host-only physical-memory backend backed by a `Vec<u8>`.
-///
 /// Page tables and zero-page operations are serviced from this buffer. The
 /// production crate has no dependency on `Vec` or this backend.
 #[derive(Debug)]
@@ -135,6 +138,36 @@ impl FailingHostPhysicalMemory {
     }
 }
 
+impl PhysicalMemory for FailingHostPhysicalMemory {
+    fn read_u64_phys(&self, addr: PhysAddr) -> Result<u64, MemoryAccessError> {
+        if addr.0 % 8 != 0 {
+            return Err(MemoryAccessError::Unaligned);
+        }
+        let index = addr.0 / 8;
+        let range = index..index + 8;
+        if range.end > self.memory.len() {
+            return Err(MemoryAccessError::OutOfBounds);
+        }
+        let bytes: [u8; 8] = self.memory[range]
+            .try_into()
+            .map_err(|_| MemoryAccessError::OutOfBounds)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn write_u64_phys(&mut self, addr: PhysAddr, value: u64) -> Result<(), MemoryAccessError> {
+        if addr.0 % 8 != 0 {
+            return Err(MemoryAccessError::Unaligned);
+        }
+        let index = addr.0 / 8;
+        let range = index..index + 8;
+        if range.end > self.memory.len() {
+            return Err(MemoryAccessError::OutOfBounds);
+        }
+        self.memory[range].copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+}
+
 /// Test allocator backend that tracks frame allocations/frees for
 /// stress-testing the `auralis-memory` paging and allocator algorithms.
 /// Does NOT own a PhysicalMemory; tests manage physical memory separately.
@@ -165,7 +198,9 @@ impl TestAllocator {
 
     /// Allocate a frame (simulating frame_allocator::allocate).
     pub fn allocate_frame(&mut self) -> Result<PhysAddr, MemoryAccessError> {
-        if self.failure_injector.allocate_failure && self.failure_injector.failure_counter >= self.failure_injector.allocate_failure_at {
+        if self.failure_injector.allocate_failure
+            && self.failure_injector.failure_counter >= self.failure_injector.allocate_failure_at
+        {
             return Err(MemoryAccessError::OutOfBounds);
         }
         let frame = PhysAddr(0x1000 * self.frames.len());
@@ -176,7 +211,9 @@ impl TestAllocator {
 
     /// Free a frame (simulating frame_allocator::deallocate).
     pub fn free_frame(&mut self, frame: PhysAddr) -> Result<(), MemoryAccessError> {
-        if self.failure_injector.free_failure && self.failure_injector.failure_counter >= self.failure_injector.free_failure_at {
+        if self.failure_injector.free_failure
+            && self.failure_injector.failure_counter >= self.failure_injector.free_failure_at
+        {
             return Err(MemoryAccessError::OutOfBounds);
         }
         if let Some(pos) = self.frames.iter().position(|f| *f == frame) {
@@ -188,7 +225,9 @@ impl TestAllocator {
 
     /// Zero a frame (simulating zeroing physical memory).
     pub fn zero_frame(&mut self, frame: PhysAddr) -> Result<(), MemoryAccessError> {
-        if self.failure_injector.zero_failure && self.failure_injector.failure_counter >= self.failure_injector.zero_failure_at {
+        if self.failure_injector.zero_failure
+            && self.failure_injector.failure_counter >= self.failure_injector.zero_failure_at
+        {
             return Err(MemoryAccessError::OutOfBounds);
         }
         self.failure_injector.failure_counter += 1;
@@ -201,55 +240,57 @@ impl TestAllocator {
     }
 }
 
-const TEST_FRAMES: usize = 64;
-const TEST_PAGES: usize = 64;
+impl auralis_memory::frame_allocator::FrameSource for TestAllocator {
+    fn allocate_phys_frame(&mut self) -> Option<PhysAddr> {
+        self.allocate_frame().ok()
+    }
 
-/// Set up a four-level page table mapping `TEST_PAGES` pages starting at
-/// `BASE_VADDR`, using the provided allocator and physical memory.
-///
-/// Returns the root page-table PhysAddr and the allocator for further ops.
-fn setup_page_table(mut allocator: TestAllocator, phys_mem: &mut FailingHostPhysicalMemory) -> (PhysAddr, TestAllocator) {
-    let root_table = allocator.allocate_frame().expect("root table frame");
-    (root_table, allocator)
+    fn free_phys_frame(&mut self, frame: PhysAddr) -> Result<(), auralis_memory::AllocError> {
+        self.free_frame(frame).map_err(|_| auralis_memory::AllocError::OutOfBounds)
+    }
 }
+
+/// PhysAddr has no methods beyond the Debug derived trait.
+/// Use PhysAddr::new() or PhysAddr(addr) to create frames.
 
 /// A test module with comprehensive tests for the memory mapping and
 /// translation algorithms.
 mod tests {
     use super::*;
     use auralis_memory::page_table::translate_address;
+    use auralis_memory::VirtAddr;
+    use auralis_memory::pte::PteFlags;
 
     #[test]
     fn test_basic_map_and_translate() {
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None).expect("test memory init");
-        let (root, mut allocator2) = setup_page_table(allocator, &mut phys_mem);
+        let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
-        let result = map_page(root, vaddr, paddr, PAGE_SIZE, &mut phys_mem);
+        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
         assert!(
             result.is_ok(),
             "map_page should succeed: {:?}",
             result.err()
         );
-        let translated = translate_address(root, vaddr);
+        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
         assert!(
-            translated.is_ok(),
-            "translate_address should succeed: {:?}",
-            translated.err()
+            translated.is_some(),
+            "translate_address should succeed"
         );
         let translated_pa = translated.unwrap();
-        assert_eq!(translated_pa, paddr, "translated phys addr should match");
+        assert_eq!(translated_pa, PhysAddr(paddr), "translated phys addr should match");
     }
 
     #[test]
     fn test_unaligned_map_fails() {
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None).expect("test memory init");
-        let (root, _) = setup_page_table(allocator, &mut phys_mem);
+        let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x10001usize; // unaligned
         let paddr = 0x200000usize;
-        let result = map_page(root, vaddr, paddr, PAGE_SIZE, &mut phys_mem);
+        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
         assert!(
             result.is_err(),
             "map_page with unaligned vaddr should fail"
@@ -260,12 +301,12 @@ mod tests {
     fn test_translate_unmapped_fails() {
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None).expect("test memory init");
-        let (root, _) = setup_page_table(allocator, &mut phys_mem);
+        let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
-        let result = translate_address(root, vaddr);
+        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
         assert!(
-            result.is_err(),
-            "translate_address of unmapped vaddr should fail"
+            translated.is_none(),
+            "translate_address of unmapped vaddr should return None"
         );
     }
 
@@ -352,7 +393,10 @@ mod tests {
         let frame2 = allocator.allocate_frame().expect("allocate 2nd");
         // First free should succeed
         let r1 = allocator.free_frame(frame1);
-        assert!(r1.is_ok(), "first free should succeed");
+        assert!(
+            r1.is_ok(),
+            "first free should succeed"
+        );
         // Second free should fail
         let r2 = allocator.free_frame(frame2);
         assert!(
