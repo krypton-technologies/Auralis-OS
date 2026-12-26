@@ -234,6 +234,22 @@ impl MemoryType {
         }
     }
 
+    /// Attempt to encode this type back to its raw Limine value, returning `None`
+    /// for types that have no valid Limine discriminant.
+    ///
+    /// This is useful for distinguishing `DeviceMemory` from `Usable`, since
+    /// `DeviceMemory.to_raw()` returns 0 (the same as `Usable`), but `try_to_raw()`
+    /// makes the distinction explicit.
+    ///
+    /// Returns `None` only for `DeviceMemory`, which has no standard Limine
+    /// discriminant. All other variants return `Some(raw)`.
+    pub const fn try_to_raw(self) -> Option<u64> {
+        match self {
+            Self::DeviceMemory => None,
+            _ => Some(self.to_raw()),
+        }
+    }
+
     /// Return true only for genuinely available/allocatable RAM.
     ///
     /// Reserved, ACPI, bootloader-reclaimable, bad, executable/module,

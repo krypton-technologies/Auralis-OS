@@ -10,7 +10,6 @@ jobs:
   test:
     name: Test on Linux
     runs-on: ubuntu-latest
-    target: x86_64-unknown-none
 
     steps:
       - name: Checkout repository
@@ -50,7 +49,7 @@ for root, dirs, files in os.walk('.'):
             try:
                 with open(path, 'rb') as fh:
                     data = fh.read()
-                    n = data.count(b'\\x00')
+                    n = data.count(b'\x00')
                     if n > 0:
                         print(f'NULL BYTES FOUND in {path}: {n}')
                         null_count += n
