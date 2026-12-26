@@ -977,4 +977,26 @@ mod tests {
         // Result depends on implementation; just verify no panic
         drop(translated);
     }
+
+    // --- MemoryType serialization tests ---
+
+    #[test]
+    fn test_memory_type_try_to_raw() {
+        // DeviceMemory.try_to_raw() should return None
+        assert!(MemoryType::DeviceMemory.try_to_raw().is_none(),
+            "DeviceMemory.try_to_raw() should return None");
+        // DeviceMemory.to_raw() returns 0 (same as Usable) for backward compatibility
+        assert_eq!(MemoryType::DeviceMemory.to_raw(), 0,
+            "DeviceMemory.to_raw() should return 0");
+        // Usable.try_to_raw() should return Some(0)
+        assert_eq!(MemoryType::Usable.try_to_raw(), Some(0),
+            "Usable.try_to_raw() should return Some(0)");
+        // Other variants should also return Some
+        assert!(MemoryType::Reserved.try_to_raw().is_some(),
+            "Reserved.try_to_raw() should return Some");
+        assert!(MemoryType::AcpiReclaimable.try_to_raw().is_some(),
+            "AcpiReclaimable.try_to_raw() should return Some");
+        assert!(MemoryType::Unknown(42).try_to_raw().is_some(),
+            "Unknown(42).try_to_raw() should return Some(42)");
+    }
 }

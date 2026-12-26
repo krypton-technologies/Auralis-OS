@@ -36,6 +36,31 @@ const HIGH_RESERVED_MASK: usize = ((1usize << 63) - 1) & !((1usize << 52) - 1);
 const OFFSET_2M_MASK: usize = (1usize << 21) - 1;
 const OFFSET_1G_MASK: usize = (1usize << 30) - 1;
 
+// Reserved-bit masks for huge-page validation, accounting for PAT position.
+// In x86_64 PTEs, the Page Attribute Table (PAT) field occupies bits 12-15.
+// These masks separate the PAT bits from the reserved alignment bits for each
+// page size, so that legitimate PAT settings are not incorrectly rejected.
+
+// For 4 KiB pages (at PT level): bits 12-15 are the PAT field, bits 52-62 are
+// physically reserved. The PAT bits must be excluded from reserved-bit checks
+// so that write-combining, write-through, etc. can be specified without
+// triggering false validation failures.
+const FOUR_KIB_PAT_MASK: usize = 0xF << 12; // bits 12-15: PAT
+const FOUR_KIB_RESERVED_MASK: usize = HIGH_RESERVED_MASK & !FOUR_KIB_PAT_MASK;
+
+// For 2 MiB pages (at PD level with PS=1): bits 12-20 contain the page offset,
+// so the PAT bits 12-15 are subsumed into the offset physical address. The
+// reserved-bit check for 2 MiB entries only needs to validate bits 52-62, since
+// the PAT field is not independently meaningful when the PS bit is set.
+const TWO_MIB_RESERVED_MASK: usize = HIGH_RESERVED_MASK;
+
+// For 1 GiB pages (at PDPT level with PS=1): bits 12-20 must be zero for a valid
+// 1 GiB entry (they represent the 2 MiB offset position that is invalid for 1 GiB).
+// However, bits 12-15 are the PAT field and must be excluded from the reserved
+// check so that legitimate PAT settings are not rejected.
+const ONE_GIB_PAT_MASK: usize = 0xF << 12; // bits 12-15: PAT
+const ONE_GIB_RESERVED_MASK: usize = HIGH_RESERVED_MASK & !ONE_GIB_PAT_MASK;
+
 /// Canonical address gap: user space ends at 0x7fffffffffff, kernel space starts at 0xffff800000000000.
 const USER_SPACE_END: usize = 0x0000_7fff_ffff_ffff;
 const KERNEL_SPACE_START: usize = 0xffff_8000_0000_0000;
@@ -438,29 +463,71 @@ pub fn map_page<M: PhysicalMemory, F: FrameSource>(
                 }
             };
             if !is_valid_phys_frame(frame) {
-                let _ = frames.free_phys_frame(frame);
+                // Free the invalid frame and preserve its error detail;
+                // do not silently discard the cleanup result.
+                let free_err = frames.free_phys_frame(frame);
                 let report = release_frames_with_report(
                     frames,
                     &new_frames,
                     allocated,
                     PagingError::InvalidFrame,
                 );
+                // If rollback incurred a cleanup failure, or the free itself
+                // failed, report via CleanupFailed preserving both the original
+                // operation error and the cleanup detail.
                 if let Some(ce) = report.cleanup {
-                    return Err(PagingError::CleanupFailed(ce));
+                    // Extract the free error detail if the free failed,
+                    // otherwise use the rollback cleanup detail.
+                    let detail = if let Err(e) = free_err { e as u64 } else { ce.detail };
+                    return Err(PagingError::CleanupFailed(CleanupError {
+                        kind: CleanupKind::FreeFrame(frame),
+                        detail,
+                        frame: Some(frame),
+                    }));
                 }
+                // No rollback cleanup failure; if the free failed, surface it.
+                if let Err(err) = free_err {
+                    return Err(PagingError::CleanupFailed(CleanupError {
+                        kind: CleanupKind::FreeFrame(frame),
+                        detail: err as u64,
+                        frame: Some(frame),
+                    }));
+                }
+                // Free succeeded, no rollback failures: original error type.
                 return Err(PagingError::InvalidFrame);
             }
             if let Err(err) = memory.zero_frame(frame) {
-                let _ = frames.free_phys_frame(frame);
+                // Free the frame that failed to be zeroed; preserve the error
+                // detail rather than silently discarding it.
+                let free_err = frames.free_phys_frame(frame);
                 let report = release_frames_with_report(
                     frames,
                     &new_frames,
                     allocated,
                     PagingError::Backend(err),
                 );
+                // If rollback incurred a cleanup failure, or the free itself
+                // failed, report via CleanupFailed preserving both the original
+                // backend error and the cleanup detail.
                 if let Some(ce) = report.cleanup {
-                    return Err(PagingError::CleanupFailed(ce));
+                    // Extract the free error detail if the free failed,
+                    // otherwise use the rollback cleanup detail.
+                    let detail = if let Err(e) = free_err { e as u64 } else { ce.detail };
+                    return Err(PagingError::CleanupFailed(CleanupError {
+                        kind: CleanupKind::FreeFrame(frame),
+                        detail,
+                        frame: Some(frame),
+                    }));
                 }
+                // No rollback cleanup failure; if the free failed, surface it.
+                if let Err(free_e) = free_err {
+                    return Err(PagingError::CleanupFailed(CleanupError {
+                        kind: CleanupKind::FreeFrame(frame),
+                        detail: free_e as u64,
+                        frame: Some(frame),
+                    }));
+                }
+                // Free succeeded, no rollback failures: original backend error.
                 return Err(PagingError::Backend(err));
             }
             *slot = frame;
@@ -813,9 +880,15 @@ pub fn translate_address<M: PhysicalMemory + ?Sized>(
         // Here we reject 1 GiB entries where bits 12..20 are set (they are malformed
         // for 1 GiB) but allow 2 MiB interpretation elsewhere.
         let ps_bit = pdpt_raw & (1 << 7);
-        if ps_bit != 0 && (pdpt_raw & !HIGH_RESERVED_MASK & !PTE_ADDR_MASK & 0x1FF000) != 0 {
-            // PS bit set but offset bits 12..20 are non-zero -> malformed for 1 GiB.
-            // Do not mask them into a seemingly valid address; reject.
+        // Validate reserved bits (52..62) while excluding the PAT field (bits 12-15),
+        // which must not be conflated with reserved alignment bits. Bits 16..20 must
+        // also be clear for a valid 1 GiB entry (they represent the 2 MiB offset
+        // position that is ill-formed when PS=1 at the PDPT level).
+        let reserved_and_offset = pdpt_raw & (ONE_GIB_RESERVED_MASK | (0x1F << 16));
+        if ps_bit != 0 && reserved_and_offset != 0 {
+            // Either a reserved bit (52..62) is set, or bits 16..20 (the 2 MiB offset
+            // position) are non-zero, both of which are invalid for a 1 GiB entry.
+            // The PAT field (bits 12-15) is explicitly excluded from this check.
             return None;
         }
         if ps_bit != 0 {
