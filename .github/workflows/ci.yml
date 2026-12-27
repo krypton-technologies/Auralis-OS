@@ -2,7 +2,7 @@ name: CI Linux Test
 
 on:
   push:
-    branches: [feature/phase-4-3-10s-test-ci-repair]
+    branches: [feature/phase-4-3-10t-real-paging-tests]
   pull_request:
     branches: [main]
 

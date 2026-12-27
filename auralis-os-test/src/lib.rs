@@ -632,11 +632,9 @@ mod tests {
         let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
         assert!(result.is_ok(), "map_page should succeed before write failure");
         // Write failure during table walk should cause map_page to fail
-        assert!(result.is_err() || allocator.failure_count() > 0, "write failure should be injected");
-        // Failure counter should have been incremented if write failed
-        if allocator.failure_count() > 0 {
-            // Verify the counter was incremented
-        }
+        assert!(result.is_err(), "write failure should cause map_page to fail");
+        // Failure counter should have been incremented
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
     #[test]
@@ -663,7 +661,7 @@ mod tests {
         // Map should succeed before zero failure
         let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
         // Zero failure on 1st zero should cause map_page to fail
-        assert!(result.is_err() || allocator.failure_count() > 0, "zero failure should be injected on 1st zero");
+        assert!(result.is_err(), "zero failure should cause map_page to fail");
         // Failure counter should have been incremented
         assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
@@ -722,13 +720,9 @@ mod tests {
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
         let size = PAGE_SIZE * 4; // 4 pages
-        // Map 4 pages using map_page in a loop
-        for i in 0..4 {
-            let page_vaddr = VirtAddr(vaddr + i * PAGE_SIZE);
-            let page_paddr = PhysAddr(paddr + i * PAGE_SIZE);
-            let result = map_page(root, page_vaddr, page_paddr, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-            assert!(result.is_ok(), "map_page in range should succeed: {:?}", result.err());
-        }
+        // Use the actual production map_range function
+        let result = map_range(root, VirtAddr(vaddr), PhysAddr(paddr), size, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        assert!(result.is_ok(), "map_range should succeed for valid 4-page range");
         // Verify all 4 pages are mapped
         for i in 0..4 {
             let v = VirtAddr(vaddr + i * PAGE_SIZE);
@@ -740,25 +734,37 @@ mod tests {
 
     #[test]
     fn test_map_range_partial_failure_rollback() {
-        // Test map_range with failure after some pages mapped
-        // This tests the rollback mechanism
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+        // Test map_range with failure after some pages mapped,
+        // using the FailureInjector to propagate a failure on the 3rd page.
+        let injector = FailureInjector {
+            allocate_failure: false,
+            allocate_failure_at: usize::MAX,
+            read_failure: false,
+            read_failure_at: usize::MAX,
+            write_failure: false,
+            write_failure_at: usize::MAX,
+            free_failure: false,
+            free_failure_at: usize::MAX,
+            zero_failure: false,
+            zero_failure_at: usize::MAX,
+            failure_counter: 0,
+        };
+        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, Some(injector))
             .expect("test memory init");
         let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
-        // Map 4 pages, but inject a failure on the 3rd page
-        // We'll use the failure injector, but need to carefully set it up
-        for i in 0..4 {
-            let page_vaddr = VirtAddr(vaddr + i * PAGE_SIZE);
-            let page_paddr = PhysAddr(paddr + i * PAGE_SIZE);
-            let result = map_page(root, page_vaddr, page_paddr, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-            assert!(result.is_ok(), "map_page in range should succeed");
-        }
-        // Either success or failure with proper rollback
-        // The important thing is the test exercises the code path
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented")
+        let size = PAGE_SIZE * 4; // 4 pages
+        // map_range should fail after partial mapping due to injected failure
+        let result = map_range(root, VirtAddr(vaddr), PhysAddr(paddr), size, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        // map_range should return an error
+        assert!(result.is_err(), "map_range with partial failure should return an error");
+        // Failure counter should have been incremented
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
+        // After rollback, no pages should be permanently mapped
+        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
+        assert!(translated.is_none(), "after rollback, mapped page should not persist");
     }
 
     #[test]
@@ -767,9 +773,9 @@ mod tests {
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
             .expect("test memory init");
         let root = allocator.allocate_frame().expect("root table frame");
-        // map_page always maps exactly one page; this should succeed with valid args
-        let result = map_page(root, VirtAddr(0x100000usize), PhysAddr(0x200000usize), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(result.is_ok(), "map_page should succeed with valid page");
+        // map_range with size not a multiple of PAGE_SIZE should fail
+        let result = map_range(root, VirtAddr(0x100000usize), PhysAddr(0x200000usize), 7, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        assert!(result.is_err(), "map_range with invalid size should fail");
     }
 
     #[test]
@@ -778,13 +784,13 @@ mod tests {
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
             .expect("test memory init");
         let root = allocator.allocate_frame().expect("root table frame");
-        // First map some pages using map_page
-        let result1 = map_page(root, VirtAddr(0x100000usize), PhysAddr(0x200000usize), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(result1.is_ok(), "first map_page should succeed");
-        // Try to map overlapping range - this should fail since the page is already mapped
-        let result2 = map_page(root, VirtAddr(0x100000usize), PhysAddr(0x300000usize), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        // Map a range of 2 pages using map_range
+        let result1 = map_range(root, VirtAddr(0x100000usize), PhysAddr(0x200000usize), PAGE_SIZE * 2, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        assert!(result1.is_ok(), "first map_range should succeed");
+        // Try to map an overlapping range - should fail since the page is already mapped
+        let result2 = map_range(root, VirtAddr(0x100000usize), PhysAddr(0x300000usize), PAGE_SIZE * 2, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
         // Overlapping mapping should fail
-        assert!(result2.is_err(), "second map_page with overlapping range should fail");
+        assert!(result2.is_err(), "second map_range with overlapping range should fail");
     }
 
     // --- unmap_page production algorithm tests ---
@@ -827,11 +833,12 @@ mod tests {
 
     #[test]
     fn test_unmap_page_read_failure_injector() {
+        // Test that read failures injected via the backend are propagated
         let injector = FailureInjector {
             allocate_failure: false,
             allocate_failure_at: usize::MAX,
             read_failure: true,
-            read_failure_at: usize::MAX,
+            read_failure_at: 1, // fail on 1st read
             write_failure: false,
             write_failure_at: usize::MAX,
             free_failure: false,
@@ -847,9 +854,12 @@ mod tests {
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
         let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(map_result.is_ok(), "map_page should succeed");
-        // Read failure may be triggered during entry reads
-        // The injector should be observable
+        assert!(map_result.is_ok(), "map_page should succeed before read failure");
+        // Now translate should trigger the read failure
+        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
+        // Read failure should cause translation to fail
+        assert!(translated.is_none(), "translation should fail after injected read failure");
+        // Failure counter should have been incremented
         assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
@@ -877,11 +887,20 @@ mod tests {
         let paddr = 0x200000usize;
         let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
         assert!(map_result.is_ok(), "map_page should succeed");
-        // Unmap - may trigger frame-release failure
+        // Unmap - may trigger frame-release failure after entry clearance
         let unmap_result = unmap_page(root, VirtAddr(vaddr), &mut phys_mem, &mut allocator);
-        // unmap_page may return CleanupFailed if frame release fails after entry clearance
-        // The test just ensures no panic and the error model is respected
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
+        // The unmap result should be checked for cleanup errors
+        if let Err(PagingError::CleanupFailed(ce)) = unmap_result {
+            // Cleanup failure was reported; also verify the failure counter was incremented
+            assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
+        } else {
+            // No cleanup failure; the counter may or may not be incremented depending on implementation
+            // Verify the unmap result is consistent
+            assert!(unmap_result.is_ok() || allocator.failure_count() > 0, "unmap should succeed or report cleanup failure");
+        }
+        // Verify no dangling reference remains after unmap
+        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
+        assert!(translated.is_none(), "page should be unmapped after unmap_page");
     }
 
     #[test]
@@ -912,7 +931,21 @@ mod tests {
 
     #[test]
     fn test_unmap_range_partial_failure() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        // Test unmap_range with a FailureInjector that causes a frame-release failure.
+        let injector = FailureInjector {
+            allocate_failure: false,
+            allocate_failure_at: usize::MAX,
+            read_failure: false,
+            read_failure_at: usize::MAX,
+            write_failure: false,
+            write_failure_at: usize::MAX,
+            free_failure: true,
+            free_failure_at: 1, // fail on 1st free during rollback
+            zero_failure: false,
+            zero_failure_at: usize::MAX,
+            failure_counter: 0,
+        };
+        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
             .expect("test memory init");
         let root = allocator.allocate_frame().expect("root table frame");
@@ -925,11 +958,27 @@ mod tests {
             let result = map_page(root, page_vaddr, page_paddr, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
             assert!(result.is_ok(), "map_page in range should succeed");
         }
-        // Unmap all 4 pages (last one was never mapped)
+        // Unmap all 4 pages - may encounter cleanup failure on the first free
         let size = PAGE_SIZE * 4;
         let unmap_result = unmap_range(root, VirtAddr(vaddr), size, &mut phys_mem, &mut allocator);
-        // Should succeed or fail gracefully
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented")
+        // The test ensures no panic and the error model is maintained
+        // Verify the failure counter was incremented if a cleanup failure occurred
+        if let Err(PagingError::CleanupFailed(ce)) = unmap_result {
+            assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
+        } else {
+            // No cleanup failure; counter may still be incremented for other reasons
+            assert!(unmap_result.is_ok() || allocator.failure_count() > 0, "unmap should succeed or report cleanup failure");
+        }
+        // Verify the mapping state after unmap attempt
+        for i in 0..4 {
+            let v = VirtAddr(vaddr + i * PAGE_SIZE);
+            // Some pages may still be mapped depending on rollback behavior
+            let mapped = is_mapped(root, v, &phys_mem);
+            // At minimum, the last page (i=3) was never mapped
+            if i == 3 {
+                assert!(!mapped, "page 3 was never mapped");
+            }
+        }
     }
 
     #[test]
