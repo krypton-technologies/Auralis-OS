@@ -21,7 +21,7 @@ use std::ops::Range;
 use auralis_memory::{
     address::{is_phys_aligned, PhysAddr},
     backend::{read_pte_checked, write_pte_checked, MemoryAccessError, PhysicalMemory},
-    page_table::{is_mapped, map_page, translate_address, unmap_page, unmap_range},
+    page_table::{is_mapped, map_page, map_range, translate_address, unmap_page, unmap_range},
     types::MemoryType,
 };
 
@@ -609,6 +609,8 @@ mod tests {
 
     #[test]
     fn test_map_page_write_failure_injector() {
+        // Test that write failures injected via the backend are propagated
+        // during map_page table-walk writes.
         let injector = FailureInjector {
             allocate_failure: false,
             allocate_failure_at: usize::MAX,
@@ -628,13 +630,20 @@ mod tests {
         let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
-        // Map should succeed before write failure
+        // Map should fail due to injected write failure during table walk
         let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(result.is_ok(), "map_page should succeed before write failure");
-        // Write failure during table walk should cause map_page to fail
+        // Write failure should cause map_page to fail
         assert!(result.is_err(), "write failure should cause map_page to fail");
+        // Verify the specific write error variant
+        match result {
+            Err(auralis_memory::PagingError::WriteExecuteConflict) => {},
+            other => panic!("Expected WriteExecuteConflict or similar write error, got {:?}", other),
+        }
         // Failure counter should have been incremented
         assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
+        // After failed map_page, no dangling reference should remain
+        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
+        assert!(translated.is_none(), "after failed map_page, page should not be mapped");
     }
 
     #[test]
@@ -699,15 +708,35 @@ mod tests {
         assert!(translated.is_none(), "rolled-back mapping should not persist");
     }
     #[test]
-    fn test_map_range_partial_failure_rollback() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+    fn test_map_page_alloc_failure_rollback() {
+        // Test that map_page properly handles allocation failure and rollback.
+        let injector = FailureInjector {
+            allocate_failure: true,
+            allocate_failure_at: 1, // fail on first allocation
+            read_failure: false,
+            read_failure_at: usize::MAX,
+            write_failure: false,
+            write_failure_at: usize::MAX,
+            free_failure: false,
+            free_failure_at: usize::MAX,
+            zero_failure: false,
+            zero_failure_at: usize::MAX,
+            failure_counter: 0,
+        };
+        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
             .expect("test memory init");
         let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
+        // Map page should fail with FrameAllocationFailed on first attempt
         let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Rollback should leave the allocator in a consistent state
+        assert!(result.is_err(), "map_page should fail with allocation failure");
+        match result {
+            Err(auralis_memory::PagingError::FrameAllocationFailed) => {},
+            other => panic!("Expected FrameAllocationFailed, got {:?}", other),
+        }
+        // Failure counter should have been incremented
         assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
