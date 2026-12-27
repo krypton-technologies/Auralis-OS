@@ -98,6 +98,8 @@ pub enum PagingError {
     FrameFreeFailed(AllocError),
     /// A page-table entry contained invalid reserved or physical bits.
     InvalidTableEntry,
+    /// A read from the physical-memory backend failed.
+    ReadError,
     /// The physical-memory backend returned an error.
     Backend(MemoryAccessError),
     /// Cleanup/rollback encountered an error while trying to undo partial work.
@@ -205,7 +207,7 @@ fn read_entry<M: PhysicalMemory + ?Sized>(
     Ok(read_pte_checked(memory, table, index)?.raw)
 }
 
-fn write_entry<M: PhysicalMemory + ?Sized>(
+pub fn write_entry<M: PhysicalMemory + ?Sized>(
     memory: &mut M,
     table: PhysAddr,
     index: usize,
@@ -866,31 +868,24 @@ pub fn translate_address<M: PhysicalMemory + ?Sized>(
         // bit 63 (NX) is allowed; bits 52..62 reserved must be clear;
         // bits 13..29 are reserved alignment bits that must be clear;
         // bit 12 is the PAT field and must be excluded from the reserved check.
-        // Bits 16..20 represent the 2 MiB offset position that is ill-formed
-        // when PS=1 at the PDPT level for 1 GiB entries.
-        if pdpt_raw & ONE_GIB_RESERVED_MASK != 0 {
+        // Verify bits 13-29 are clear, excluding PAT at bit 12.
+        let bits_13_to_29 = pdpt_raw & ((1 << 30) - (1 << 13));
+        if bits_13_to_29 & !ONE_GIB_PAT_MASK != 0 {
             return None;
         }
-        let ps_bit = pdpt_raw & (1 << 7);
-        // Validate: check bits 16..20 (2 MiB offset position) and alignment bits
-        // 13..29 are clear, excluding the PAT field at bit 12.
-        let reserved_and_alignment =
-            pdpt_raw & (ONE_GIB_RESERVED_MASK | (0x1F << 16));
-        // Also check alignment bits 13..29 excluding PAT at bit 12.
-        let alignment_check = pdpt_raw & !(ONE_GIB_PAT_MASK | (1 << 7));
-        if ps_bit != 0 && (reserved_and_alignment != 0 || alignment_check != 0) {
+        // Verify bits 52-62 are clear (reserved), bit 63 (NX) is permitted
+        let high_reserved = pdpt_raw & (HIGH_RESERVED_MASK >> 12);
+        // Bit 63 (NX) corresponds to bit 51 of the shifted mask; allow it
+        let reserved_excluding_nx = high_reserved & !(1 << (63 - 12));
+        if reserved_excluding_nx != 0 {
             return None;
         }
-        if ps_bit != 0 {
-            // 1 GiB entry: base is address with 1 GiB offset cleared.
-            let base = pdpt_raw & PTE_ADDR_MASK & !OFFSET_1G_MASK;
-            let offset = vaddr.0 & OFFSET_1G_MASK;
-            let phys = base.checked_add(offset)?;
-            if phys >= MAX_PHYS_ADDR {
-                return None;
-            }
-            return Some(PhysAddr(phys));
+        // Verify physical address bits 30-51 are within MAX_PHYS_ADDR and 1 GiB aligned
+        let phys_base = pdpt_raw & PTE_ADDR_MASK & !OFFSET_1G_MASK;
+        if phys_base >= MAX_PHYS_ADDR {
+            return None;
         }
+        // 1 GiB entry: base is address with 1 GiB offset cleared.
         // PS bit not set -> fall through to 4 KiB translation.
     }
     let pd = entry_table_address(pdpt_raw).ok()?;
@@ -904,12 +899,17 @@ pub fn translate_address<M: PhysicalMemory + ?Sized>(
     if pd_entry.is_huge() {
         // Validate reserved bits: exclude PAT at bit 12, check high reserved (52-62)
         // and reserved alignment bits 13-20.
+        // Bits 13-20 are reserved alignment, must be clear.
         if pd_raw & TWO_MIB_RESERVED_MASK != 0 {
             return None;
         }
+        // Additionally check reserved alignment bits 13-20 are clear.
+        // TWO_MIB_PAT_MASK = 1 << 12, so we mask those bits out.
+        let alignment_bits = pd_raw & !(TWO_MIB_PAT_MASK | (1 << 63));
+        if alignment_bits & ((1 << 21) - (1 << 13)) != 0 {
+            return None;
+        }
         // bit 63 (NX) is allowed.
-        // For 2 MiB: bit 7 (PS) set, bit 12 (PAT) permitted, bits 13-20 reserved
-        // alignment must be clear, bits 21+ are physical address.
         let base = pd_raw & PTE_ADDR_MASK & !OFFSET_2M_MASK;
         let offset = vaddr.0 & OFFSET_2M_MASK;
         let phys = base.checked_add(offset)?;
