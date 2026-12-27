@@ -2,7 +2,7 @@ name: CI Linux Test
 
 on:
   push:
-    branches: [feature/paging-correctness-ci-verification]
+    branches: [feature/architectural-paging-validation]
   pull_request:
     branches: [main]
 
@@ -16,26 +16,29 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Rust toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@stable
         with:
           profile: minimal
           toolchain: stable
           target: x86_64-unknown-none
 
       - name: Cache Cargo registry
-        uses: actions/cache@v3
+        uses: Swatinem/rust-cache@v2
         with:
-          path: ~/.cargo/registry
           key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          path: ~/.cargo/registry
 
-      - name: Build workspace (check)
+      - name: Format check
+        run: cargo fmt --all -- --check 2>&1
+
+      - name: Workspace check
         run: cargo check --workspace 2>&1
 
-      - name: Build auralis-os kernel
-        run: cargo build -p auralis-os --target x86_64-unknown-none 2>&1
+      - name: Workspace test check
+        run: cargo check --workspace --tests 2>&1
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check 2>&1
+      - name: Build kernel
+        run: cargo build -p auralis-os --target x86_64-unknown-none 2>&1
 
       - name: Source integrity check - null byte detection
         run: |
@@ -57,7 +60,7 @@ for root, dirs, files in os.walk('.'):
                 pass
 if null_count > 0:
     sys.exit(1)
-  " 2>&1
+" 2>&1
 
       - name: Run auralis-memory tests
         run: cargo test -p auralis-memory 2>&1

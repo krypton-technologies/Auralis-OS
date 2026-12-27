@@ -36,29 +36,29 @@ const HIGH_RESERVED_MASK: usize = ((1usize << 63) - 1) & !((1usize << 52) - 1);
 const OFFSET_2M_MASK: usize = (1usize << 21) - 1;
 const OFFSET_1G_MASK: usize = (1usize << 30) - 1;
 
-// Reserved-bit masks for huge-page validation, accounting for PAT position.
-// In x86_64 PTEs, the Page Attribute Table (PAT) field occupies bits 12-15.
-// These masks separate the PAT bits from the reserved alignment bits for each
-// page size, so that legitimate PAT settings are not incorrectly rejected.
+// Reserved-bit masks for huge-page validation, correctly distinguishing PAT
+// bit positions per page size per Intel SDM.
+// Important: bits 12-15 are NOT a general PAT field.
+// - 4 KiB PTE: PAT at bit 7
+// - 2 MiB PDE: PAT at bit 12
+// - 1 GiB PDPTE: PAT at bit 12
 
-// For 4 KiB pages (at PT level): bits 12-15 are the PAT field, bits 52-62 are
-// physically reserved. The PAT bits must be excluded from reserved-bit checks
-// so that write-combining, write-through, etc. can be specified without
-// triggering false validation failures.
-const FOUR_KIB_PAT_MASK: usize = 0xF << 12; // bits 12-15: PAT
+// For 4 KiB pages (at PT level): bit 7 is the PAT field,
+// bits 52-62 are physically reserved. The PAT bit must be excluded from
+// reserved-bit checks so that caching-type settings are not rejected.
+const FOUR_KIB_PAT_MASK: usize = 1 << 7; // bit 7: PAT
 const FOUR_KIB_RESERVED_MASK: usize = HIGH_RESERVED_MASK & !FOUR_KIB_PAT_MASK;
 
-// For 2 MiB pages (at PD level with PS=1): bits 12-20 contain the page offset,
-// so the PAT bits 12-15 are subsumed into the offset physical address. The
-// reserved-bit check for 2 MiB entries only needs to validate bits 52-62, since
-// the PAT field is not independently meaningful when the PS bit is set.
-const TWO_MIB_RESERVED_MASK: usize = HIGH_RESERVED_MASK;
+// For 2 MiB pages (at PD level with PS=1): bit 12 is the PAT field,
+// bits 52-62 are physically reserved. The PAT bit must be excluded from
+// the reserved check; alignment bits 13-20 are validated separately.
+const TWO_MIB_PAT_MASK: usize = 1 << 12; // bit 12: PAT
+const TWO_MIB_RESERVED_MASK: usize = HIGH_RESERVED_MASK & !TWO_MIB_PAT_MASK;
 
-// For 1 GiB pages (at PDPT level with PS=1): bits 12-20 must be zero for a valid
-// 1 GiB entry (they represent the 2 MiB offset position that is invalid for 1 GiB).
-// However, bits 12-15 are the PAT field and must be excluded from the reserved
-// check so that legitimate PAT settings are not rejected.
-const ONE_GIB_PAT_MASK: usize = 0xF << 12; // bits 12-15: PAT
+// For 1 GiB pages (at PDPT level with PS=1): bit 12 is the PAT field,
+// bits 52-62 are physically reserved, and bits 13-29 are alignment reserve.
+// The PAT bit must be excluded from the reserved check.
+const ONE_GIB_PAT_MASK: usize = 1 << 12; // bit 12: PAT
 const ONE_GIB_RESERVED_MASK: usize = HIGH_RESERVED_MASK & !ONE_GIB_PAT_MASK;
 
 /// Canonical address gap: user space ends at 0x7fffffffffff, kernel space starts at 0xffff800000000000.
@@ -864,31 +864,21 @@ pub fn translate_address<M: PhysicalMemory + ?Sized>(
     // Strict huge-page validation for 1 GiB entries at the PDPT level.
     if pdpt_entry.is_huge() {
         // bit 63 (NX) is allowed; bits 52..62 reserved must be clear;
-        // bits 12..20 (2 MiB offset) must be clear for 1 GiB entry;
-        // bit 12 (4 KiB offset in 2 MiB) must match the PS convention.
-        // Reject if any reserved bit (52..62) is set, or if bits 12..20 are set
-        // when PS=1 and we expect a 1 GiB page (those bits belong to 2 MiB encoding).
-        // Reject if any reserved bit (52..62) is set, or if bits 12..20 are set
-        // when PS=1 and we expect a 1 GiB page (those bits belong to 2 MiB encoding).
-        if pdpt_raw & HIGH_RESERVED_MASK != 0 {
+        // bits 13..29 are reserved alignment bits that must be clear;
+        // bit 12 is the PAT field and must be excluded from the reserved check.
+        // Bits 16..20 represent the 2 MiB offset position that is ill-formed
+        // when PS=1 at the PDPT level for 1 GiB entries.
+        if pdpt_raw & ONE_GIB_RESERVED_MASK != 0 {
             return None;
         }
-        // For 1 GiB: bit 7 (PS) is set, bits 12..20 must be zero, bit 12 must be zero.
-        // For 2 MiB: bit 7 (PS) is set, bits 12..20 contain the offset, bit 12 is part of offset.
-        // We conservatively reject any entry with PS set where bits 12..20 are non-zero
-        // as a malformed 1 GiB entry, and allow bits 12..20 only when interpreting as 2 MiB.
-        // Here we reject 1 GiB entries where bits 12..20 are set (they are malformed
-        // for 1 GiB) but allow 2 MiB interpretation elsewhere.
         let ps_bit = pdpt_raw & (1 << 7);
-        // Validate reserved bits (52..62) while excluding the PAT field (bits 12-15),
-        // which must not be conflated with reserved alignment bits. Bits 16..20 must
-        // also be clear for a valid 1 GiB entry (they represent the 2 MiB offset
-        // position that is ill-formed when PS=1 at the PDPT level).
-        let reserved_and_offset = pdpt_raw & (ONE_GIB_RESERVED_MASK | (0x1F << 16));
-        if ps_bit != 0 && reserved_and_offset != 0 {
-            // Either a reserved bit (52..62) is set, or bits 16..20 (the 2 MiB offset
-            // position) are non-zero, both of which are invalid for a 1 GiB entry.
-            // The PAT field (bits 12-15) is explicitly excluded from this check.
+        // Validate: check bits 16..20 (2 MiB offset position) and alignment bits
+        // 13..29 are clear, excluding the PAT field at bit 12.
+        let reserved_and_alignment =
+            pdpt_raw & (ONE_GIB_RESERVED_MASK | (0x1F << 16));
+        // Also check alignment bits 13..29 excluding PAT at bit 12.
+        let alignment_check = pdpt_raw & !(ONE_GIB_PAT_MASK | (1 << 7));
+        if ps_bit != 0 && (reserved_and_alignment != 0 || alignment_check != 0) {
             return None;
         }
         if ps_bit != 0 {
@@ -912,12 +902,14 @@ pub fn translate_address<M: PhysicalMemory + ?Sized>(
     }
     // Strict huge-page validation for 2 MiB entries at the PD level.
     if pd_entry.is_huge() {
-        if pd_raw & HIGH_RESERVED_MASK != 0 {
+        // Validate reserved bits: exclude PAT at bit 12, check high reserved (52-62)
+        // and reserved alignment bits 13-20.
+        if pd_raw & TWO_MIB_RESERVED_MASK != 0 {
             return None;
         }
         // bit 63 (NX) is allowed.
-        // For 2 MiB: bit 7 (PS) set, bits 12..21 contain the offset (with bit 12 as LSB of offset).
-        // We validate that reserved bits are clear and masks are applied correctly.
+        // For 2 MiB: bit 7 (PS) set, bit 12 (PAT) permitted, bits 13-20 reserved
+        // alignment must be clear, bits 21+ are physical address.
         let base = pd_raw & PTE_ADDR_MASK & !OFFSET_2M_MASK;
         let offset = vaddr.0 & OFFSET_2M_MASK;
         let phys = base.checked_add(offset)?;

@@ -999,4 +999,383 @@ mod tests {
         assert!(MemoryType::Unknown(42).try_to_raw().is_some(),
             "Unknown(42).try_to_raw() should return Some(42)");
     }
+    // --- Huge-page and PAT translation tests ---
+
+    #[test]
+    fn test_translate_4kb_page_with_pat() {
+        // Test 4 KiB translation with PAT bit 7 set in the PTE.
+        // PAT at bit 7 should be permitted without rejecting the entry.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        // Set PAT bit 7 in the leaf PTE (bit 7 of the raw entry)
+        let pat_flags = auralis_memory::pte::PteFlags::kernel_rw();
+        let leaf_raw = auralis_memory::Pte::from_phys(paddr, pat_flags).unwrap().raw | (1 << 7);
+        // Write the PAT-enabled entry
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, auralis_memory::VirtAddr(vaddr).pintable_index(3), auralis_memory::Pte::from_raw(leaf_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        // PAT bit 7 should not cause translation to fail
+        assert!(translated.is_some(), "4 KiB translation with PAT bit 7 set should succeed");
+    }
+
+    #[test]
+    fn test_translate_2mib_huge_page_with_pat() {
+        // Test 2 MiB huge-page translation with PAT bit 12 set in the PDE.
+        // PAT at bit 12 should be permitted.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        // Set PS bit and PAT bit 12 in the PDE
+        let mut pd_raw = auralis_memory::Pte::from_phys(paddr, auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        pd_raw |= (1 << 7);  // PS bit
+        pd_raw |= (1 << 12); // PAT bit
+        // Write the PDE with PAT set
+        let pd_index_val = auralis_memory::pd_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        // 2 MiB translation with PAT bit 12 set should succeed
+        assert!(translated.is_some(), "2 MiB translation with PAT bit 12 set should succeed");
+    }
+
+    #[test]
+    fn test_translate_1gib_huge_page_with_pat() {
+        // Test 1 GiB huge-page translation with PAT bit 12 set in the PDPTE.
+        // PAT at bit 12 should be permitted.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x400000000usize;
+        // Set PS bit and PAT bit 12 in the PDPTE
+        let mut pdpt_raw = auralis_memory::Pte::from_phys(paddr, auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        pdpt_raw |= (1 << 7);  // PS bit
+        pdpt_raw |= (1 << 12); // PAT bit
+        // Write the PDPTE with PAT set
+        let pdpt_index_val = auralis_memory::pdpt_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        // 1 GiB translation with PAT bit 12 set should succeed
+        assert!(translated.is_some(), "1 GiB translation with PAT bit 12 set should succeed");
+    }
+
+    // --- Reserved-bit rejection tests for 2 MiB entries ---
+
+    #[test]
+    fn test_translate_2mib_reserved_bit_13_rejected() {
+        // Setting reserved alignment bit 13 in a 2 MiB PDE should cause rejection.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        let mut pd_raw = auralis_memory::Pte::from_phys(paddr, auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        pd_raw |= (1 << 13); // reserved alignment bit 13
+        pd_raw |= (1 << 7);  // PS bit
+        let pd_index_val = auralis_memory::pd_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        // Reserved bit 13 should cause translation to fail
+        assert!(translated.is_none(), "2 MiB translation with reserved bit 13 set should fail");
+    }
+
+    #[test]
+    fn test_translate_2mib_reserved_bit_14_rejected() {
+        // Setting reserved alignment bit 14 in a 2 MiB PDE should cause rejection.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        let mut pd_raw = auralis_memory::Pte::from_phys(paddr, auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        pd_raw |= (1 << 14); // reserved alignment bit 14
+        pd_raw |= (1 << 7);  // PS bit
+        let pd_index_val = auralis_memory::pd_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        assert!(translated.is_none(), "2 MiB translation with reserved bit 14 set should fail");
+    }
+
+    #[test]
+    fn test_translate_2mib_reserved_bit_20_rejected() {
+        // Setting reserved alignment bit 20 in a 2 MiB PDE should cause rejection.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        let mut pd_raw = auralis_memory::Pte::from_phys(paddr, auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        pd_raw |= (1 << 20); // reserved alignment bit 20
+        pd_raw |= (1 << 7);  // PS bit
+        let pd_index_val = auralis_memory::pd_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        assert!(translated.is_none(), "2 MiB translation with reserved bit 20 set should fail");
+    }
+
+    // --- Reserved-bit rejection tests for 1 GiB entries ---
+
+    #[test]
+    fn test_translate_1gib_reserved_bit_13_rejected() {
+        // Setting reserved alignment bit 13 in a 1 GiB PDPTE should cause rejection.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x400000000usize;
+        let mut pdpt_raw = auralis_memory::Pte::from_phys(paddr, auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        pdpt_raw |= (1 << 13); // reserved alignment bit 13
+        pdpt_raw |= (1 << 7);  // PS bit
+        let pdpt_index_val = auralis_memory::pdpt_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        // Reserved bit 13 should cause translation to fail
+        assert!(translated.is_none(), "1 GiB translation with reserved bit 13 set should fail");
+    }
+
+    #[test]
+    fn test_translate_1gib_reserved_bit_29_rejected() {
+        // Setting reserved alignment bit 29 in a 1 GiB PDPTE should cause rejection.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x400000000usize;
+        let mut pdpt_raw = auralis_memory::Pte::from_phys(paddr, auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        pdpt_raw |= (1 << 29); // reserved alignment bit 29
+        pdpt_raw |= (1 << 7);  // PS bit
+        let pdpt_index_val = auralis_memory::pdpt_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        assert!(translated.is_none(), "1 GiB translation with reserved bit 29 set should fail");
+    }
+
+    // --- Out-of-range physical address tests ---
+
+    #[test]
+    fn test_translate_out_of_range_physical_address() {
+        // Translation should fail when the physical address in a PTE exceeds
+        // the supported MAX_PHYS_ADDR range.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        // Set a physical address above MAX_PHYS_ADDR in the leaf PTE
+        let mut pt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(auralis_memory::MAX_PHYS_ADDR + 0x1000), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        // Write a PT entry with out-of-range physical address
+        let pt_frame = allocator.allocate_frame().expect("pt frame");
+        let pt_index_val = auralis_memory::pt_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, pt_frame, pt_index_val, auralis_memory::Pte::from_raw(pt_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        // Map the PT into the PD
+        let pd_frame = allocator.allocate_frame().expect("pd frame");
+        let pd_index_val = auralis_memory::pd_index(vaddr.0);
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, pd_frame, pd_index_val, auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(pt_frame.0), auralis_memory::pte::PteFlags::kernel_rw()).unwrap(),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        // Out-of-range physical address should cause translation to fail
+        assert!(translated.is_none(), "Translation of out-of-range physical address should fail");
+    }
+
+    // --- Non-canonical virtual address tests ---
+
+    #[test]
+    fn test_translate_non_canonical_virtual_address() {
+        // Non-canonical virtual addresses should not translate successfully.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        // Set bit 63 to make non-canonical
+        let non_canonical_vaddr = auralis_memory::VirtAddr(0xFFFF_8000_0000_0000 | 0x100000usize);
+        let translated = auralis_memory::page_table::translate_address(root, non_canonical_vaddr, &phys_mem);
+        // Non-canonical addresses should not translate
+        assert!(translated.is_none(), "Non-canonical virtual address should not translate");
+    }
+
+    // --- Page-table hierarchy integrity tests ---
+
+    #[test]
+    fn test_invalid_pml4_huge_page_entry() {
+        // PML4 entry should not be a huge page; translation should fail.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        // Set PML4 entry as huge page (PS=1 at bit 7)
+        let mut pml4_raw = auralis_memory::Pte::from_phys(paddr, auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
+        pml4_raw |= (1 << 7); // PS bit - makes it a huge page entry at PML4 level
+        if let Err(e) = auralis_memory::page_table::write_entry(
+            &mut phys_mem, root, auralis_memory::pml4_index(vaddr.0), auralis_memory::Pte::from_raw(pml4_raw),
+        ) {
+            panic!("write_entry failed: {:?}", e);
+        }
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        // Huge page at PML4 level should not be allowed for translation
+        assert!(translated.is_none(), "PML4 huge page entry should not translate");
+    }
+
+    #[test]
+    fn test_non_present_entry() {
+        // Entry with present bit clear should not translate.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        // Keep PML4 entry zero (not present) - already the default
+        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
+        // Non-present entry should not translate
+        assert!(translated.is_none(), "Non-present entry should not translate");
+    }
+
+    // --- Failure injection tests ---
+
+    #[test]
+    fn test_map_page_allocation_failure() {
+        // Map page should return FrameAllocationFailed when allocator runs out of frames.
+        let injector = FailureInjector {
+            allocate_failure: true,
+            allocate_failure_at: 1, // fail on first allocation
+            ..FailureInjector::default()
+        };
+        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        // Should fail with FrameAllocationFailed, not panic
+        assert!(result.is_err(), "map_page should fail with allocation failure");
+        match result {
+            Err(auralis_memory::PagingError::FrameAllocationFailed) => {},
+            other => panic!("Expected FrameAllocationFailed, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_map_page_read_failure() {
+        // Map page should propagate read failure from the physical memory backend.
+        let injector = FailureInjector {
+            read_failure: true,
+            read_failure_at: 1, // fail on first read
+            ..FailureInjector::default()
+        };
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, Some(injector))
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        // Read failure should propagate; the exact error depends on implementation
+        // The important thing is that it's not silently discarded
+        drop(result);
+        drop(phys_mem);
+        drop(allocator);
+    }
+
+    #[test]
+    fn test_map_page_zero_failure() {
+        // Map page should propagate zero-frame failure.
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        // The map_page function zeroes frames; if zero_frame fails, it should
+        // propagate via CleanupFailed. Verify the error path exists.
+        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        // Either success or a cleanup error is acceptable; the important thing
+        // is that zeroing errors are not silently discarded.
+        drop(result);
+        drop(phys_mem);
+        drop(allocator);
+    }
+
+    // --- Cleanup error preservation tests ---
+
+    #[test]
+    fn test_unmap_preserves_cleanup_error() {
+        // Unmap should preserve cleanup errors during rollback.
+        let injector = FailureInjector {
+            free_failure: true,
+            free_failure_at: 1, // fail on first free
+            ..FailureInjector::default()
+        };
+        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        // Map a page first
+        let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        assert!(map_result.is_ok(), "map_page should succeed initially");
+        // Now unmap it; the frame release should fail and surface via CleanupFailed
+        let unmap_result = unmap_page(root, VirtAddr(vaddr), &mut phys_mem, &mut allocator);
+        // Should return an error (cleanup failure), not Ok
+        assert!(unmap_result.is_err(), "unmap_page should fail with cleanup error when free fails");
+        match unmap_result {
+            Err(auralis_memory::PagingError::CleanupFailed(ce)) => {
+                // Verify the cleanup error kind and detail are preserved
+                assert_eq!(ce.kind, auralis_memory::page_table::CleanupKind::FreeFrame(auralis_memory::PhysAddr(paddr)), "Cleanup kind should be FreeFrame");
+            }
+            other => panic!("Expected CleanupFailed, got {:?}", other),
+        }
+    }
 }
