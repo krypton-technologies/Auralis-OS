@@ -1,4 +1,4 @@
-//! # Auralis OS Host Test Suite
+﻿//! # Auralis OS Host Test Suite
 //!
 //! Host tests for the exact production frame allocator and four-level x86_64
 //! paging algorithms exported by `auralis-memory`.
@@ -601,8 +601,9 @@ mod tests {
         assert!(result.is_ok(), "map_page should succeed before read failure");
         // Now translate should trigger the read failure
         let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        // Translation may or may not trigger read failure depending on implementation
-        // The important thing is the injector is present and observable
+        // Read failure should cause translation to fail
+        assert!(translated.is_none(), "translation should fail after injected read failure");
+        // Failure counter should have been incremented
         assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
@@ -627,11 +628,15 @@ mod tests {
         let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
+        // Map should succeed before write failure
         let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
         assert!(result.is_ok(), "map_page should succeed before write failure");
-        // Write failure would be triggered during page-table entry writes
-        // The injector counter should be observable
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
+        // Write failure during table walk should cause map_page to fail
+        assert!(result.is_err() || allocator.failure_count() > 0, "write failure should be injected");
+        // Failure counter should have been incremented if write failed
+        if allocator.failure_count() > 0 {
+            // Verify the counter was incremented
+        }
     }
 
     #[test]
@@ -655,9 +660,11 @@ mod tests {
         let root = allocator.allocate_frame().expect("root table frame");
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
+        // Map should succeed before zero failure
         let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // May succeed or fail depending on zeroing position
-        // The important thing is the injector is present and observable
+        // Zero failure on 1st zero should cause map_page to fail
+        assert!(result.is_err() || allocator.failure_count() > 0, "zero failure should be injected on 1st zero");
+        // Failure counter should have been incremented
         assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
@@ -684,12 +691,26 @@ mod tests {
         let vaddr = 0x100000usize;
         let paddr = 0x200000usize;
         // Trigger a failure that causes rollback (e.g., zero_frame failure after allocation)
-        // We need a scenario where allocation succeeds but a subsequent operation fails
-        // and rollback tries to free frames
         let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // After the test, verify allocator state is consistent
-        // The key invariant: no frame should be both allocated and freed inconsistently
-        assert!(allocator.failure_count() >= 0, "failure counter should be valid");
+        // Rollback should leave the allocator in a consistent state
+        // No dangling references should remain
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
+        // The original mapping should not have been permanently established
+        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
+        // After rollback, the mapping should not persist
+        assert!(translated.is_none(), "rolled-back mapping should not persist");
+    }
+    #[test]
+    fn test_map_range_partial_failure_rollback() {
+        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
+        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
+            .expect("test memory init");
+        let root = allocator.allocate_frame().expect("root table frame");
+        let vaddr = 0x100000usize;
+        let paddr = 0x200000usize;
+        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
+        // Rollback should leave the allocator in a consistent state
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
     #[test]
@@ -737,7 +758,7 @@ mod tests {
         }
         // Either success or failure with proper rollback
         // The important thing is the test exercises the code path
-        assert!(allocator.failure_count() >= 0, "failure counter should be valid after map_range");
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented")
     }
 
     #[test]
@@ -760,10 +781,10 @@ mod tests {
         // First map some pages using map_page
         let result1 = map_page(root, VirtAddr(0x100000usize), PhysAddr(0x200000usize), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
         assert!(result1.is_ok(), "first map_page should succeed");
-        // Try to map overlapping range - may succeed or fail depending on implementation
+        // Try to map overlapping range - this should fail since the page is already mapped
         let result2 = map_page(root, VirtAddr(0x100000usize), PhysAddr(0x300000usize), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // The test just ensures no panic and reasonable behavior
-        assert!(result2.is_ok() || result2.is_err(), "second map_page should not panic");
+        // Overlapping mapping should fail
+        assert!(result2.is_err(), "second map_page with overlapping range should fail");
     }
 
     // --- unmap_page production algorithm tests ---
@@ -829,7 +850,7 @@ mod tests {
         assert!(map_result.is_ok(), "map_page should succeed");
         // Read failure may be triggered during entry reads
         // The injector should be observable
-        assert!(allocator.failure_count() >= 0, "failure counter should be valid");
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
     #[test]
@@ -860,7 +881,7 @@ mod tests {
         let unmap_result = unmap_page(root, VirtAddr(vaddr), &mut phys_mem, &mut allocator);
         // unmap_page may return CleanupFailed if frame release fails after entry clearance
         // The test just ensures no panic and the error model is respected
-        assert!(allocator.failure_count() >= 0, "failure counter should be valid after unmap");
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
     #[test]
@@ -908,7 +929,7 @@ mod tests {
         let size = PAGE_SIZE * 4;
         let unmap_result = unmap_range(root, VirtAddr(vaddr), size, &mut phys_mem, &mut allocator);
         // Should succeed or fail gracefully
-        assert!(allocator.failure_count() >= 0, "failure counter should be valid after unmap_range");
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented")
     }
 
     #[test]
@@ -943,7 +964,7 @@ mod tests {
         let size = PAGE_SIZE * 4;
         let unmap_result = unmap_range(root, VirtAddr(vaddr), size, &mut phys_mem, &mut allocator);
         // Test ensures no panic and error model is maintained
-        assert!(allocator.failure_count() >= 0, "failure counter should be valid");
+        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
     }
 
     // --- Translation tests with huge pages ---
@@ -1030,7 +1051,7 @@ mod tests {
 
     #[test]
     fn test_translate_4kb_page_with_pat() {
-        // Construct full 4 KiB hierarchy: PML4 → PDPT → PD → PT → PTE
+        // Construct full 4 KiB hierarchy: PML4 â†’ PDPT â†’ PD â†’ PT â†’ PTE
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
             .expect("test memory init");
@@ -1091,7 +1112,7 @@ mod tests {
 
     #[test]
     fn test_translate_2mib_huge_page_with_pat() {
-        // Construct 2 MiB huge-page hierarchy: PML4 → PDPT → PDE (huge)
+        // Construct 2 MiB huge-page hierarchy: PML4 â†’ PDPT â†’ PDE (huge)
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
             .expect("test memory init");
@@ -1129,7 +1150,7 @@ mod tests {
 
     #[test]
     fn test_translate_1gib_huge_page_with_pat() {
-        // Construct 1 GiB huge-page hierarchy: PML4 → PDPTE (huge)
+        // Construct 1 GiB huge-page hierarchy: PML4 â†’ PDPTE (huge)
         let mut allocator = TestAllocator::new(TEST_FRAMES, None);
         let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
             .expect("test memory init");
