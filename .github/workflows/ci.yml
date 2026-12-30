@@ -1,5 +1,10 @@
 name: CI Linux Test
 
+# This repository uses the SHA-256 Git object format. actions/checkout@v4 runs
+# `git init`, which otherwise defaults to SHA-1 and cannot fetch from origin.
+env:
+  GIT_DEFAULT_HASH: sha256
+
 on:
   push:
     branches: [feature/phase-4-3-10v-verified-paging-tests]
