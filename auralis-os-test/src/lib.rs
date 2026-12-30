@@ -4004,8 +4004,9 @@ mod tests {
         assert_eq!(report.kernel_start, PhysAddr(6 * PAGE_SIZE));
         assert_eq!(report.kernel_end, PhysAddr(8 * PAGE_SIZE));
 
-        let reserved_frames = [2usize, 6, 7, 14, 15, 16, 17, 18, 22,
-            0usize, 1, 3, 12, 13, 19, 20, 21];
+        let reserved_frames = [
+            2usize, 6, 7, 14, 15, 16, 17, 18, 22, 0usize, 1, 3, 12, 13, 19, 20, 21,
+        ];
         for frame in reserved_frames {
             assert!(
                 allocator.is_frame_reserved(frame),
@@ -4016,8 +4017,10 @@ mod tests {
             assert_eq!(allocator.free_frame(frame), Err(AllocError::ReservedFrame));
         }
         for hole in [0usize, 1, 3, 12, 13, 19, 20, 21] {
-            assert!(allocator.is_frame_reserved(hole),
-                "hole {hole} must be permanently reserved after fix");
+            assert!(
+                allocator.is_frame_reserved(hole),
+                "hole {hole} must be permanently reserved after fix"
+            );
             assert!(allocator.is_frame_allocated(hole));
             assert!(!allocator.is_frame_free(hole));
         }
