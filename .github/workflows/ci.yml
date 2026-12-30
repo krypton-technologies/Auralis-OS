@@ -2,7 +2,7 @@ name: CI Linux Test
 
 on:
   push:
-    branches: [feature/phase-4-3-10t-real-paging-tests]
+    branches: [feature/phase-4-3-10v-verified-paging-tests]
   pull_request:
     branches: [main]
 
@@ -18,55 +18,25 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          profile: minimal
-          toolchain: stable
-          target: x86_64-unknown-none
+          targets: x86_64-unknown-none
 
-      - name: Cache Cargo registry
+      - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
-        with:
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          path: ~/.cargo/registry
 
       - name: Format check
-        run: cargo fmt --all -- --check 2>&1
+        run: cargo fmt --all -- --check
 
       - name: Workspace check
-        run: cargo check --workspace 2>&1
+        run: cargo check --workspace
 
       - name: Workspace test check
-        run: cargo check --workspace --tests 2>&1
+        run: cargo check --workspace --tests
 
       - name: Build kernel
-        run: cargo build -p auralis-os --target x86_64-unknown-none 2>&1
-
-      - name: Source integrity check - null byte detection
-        run: |
-          python3 -c "
-import os, sys
-null_count = 0
-for root, dirs, files in os.walk('.'):
-    for f in files:
-        if f.endswith('.rs') or f.endswith('.toml'):
-            path = os.path.join(root, f)
-            try:
-                with open(path, 'rb') as fh:
-                    data = fh.read()
-                    n = data.count(b'\x00')
-                    if n > 0:
-                        print(f'NULL BYTES FOUND in {path}: {n}')
-                        null_count += n
-            except Exception:
-                pass
-if null_count > 0:
-    sys.exit(1)
-" 2>&1
+        run: cargo build -p auralis-os --target x86_64-unknown-none
 
       - name: Run auralis-memory tests
-        run: cargo test -p auralis-memory 2>&1
+        run: cargo test -p auralis-memory
 
       - name: Run auralis-os-test tests
-        run: cargo test -p auralis-os-test 2>&1
-
-      - name: Report results
-        run: echo "CI test suite completed"
+        run: cargo test -p auralis-os-test

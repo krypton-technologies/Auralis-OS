@@ -252,12 +252,13 @@ impl MemoryType {
 
     /// Return true only for genuinely available/allocatable RAM.
     ///
-    /// Reserved, ACPI, bootloader-reclaimable, bad, executable/module,
-    /// framebuffer, reserved-mapped, and unknown types all return `false`.
+    /// Both `Usable` and its `Available` alias return `true`. Reserved, ACPI,
+    /// bootloader-reclaimable, bad, executable/module, framebuffer,
+    /// reserved-mapped, device-memory, and unknown types all return `false`.
     /// Reclaimable types are deliberately kept unavailable until an explicit
     /// reclamation mechanism exists.
     pub const fn is_available(self) -> bool {
-        matches!(self, Self::Usable)
+        matches!(self, Self::Usable | Self::Available)
     }
 
     /// Return true for reclaimable categories that are still not immediately
@@ -317,18 +318,81 @@ mod tests {
     }
 
     #[test]
-    fn memory_type_device_memory_not_available_nor_reclaimable() {
-        // DeviceMemory has no standard Limine discriminant; round-trip through
-        // to_raw()/from_raw() loses the DeviceMemory identity (it maps to
-        // Unknown(0) / Usable from the protocol side).
-        let dt = MemoryType::DeviceMemory;
-        assert!(!dt.is_available(), "DeviceMemory should not be available");
-        assert!(!dt.is_reclaimable(), "DeviceMemory should not be reclaimable");
-        assert!(dt.is_unknown(), "DeviceMemory should be unknown from Limine perspective");
-        // to_raw() returns 0 (same as Usable), but from_raw(0) gives Usable,
-        // demonstrating the one-way nature of the DeviceMemory discriminant.
-        assert_eq!(dt.to_raw(), 0, "DeviceMemory.to_raw() returns 0");
-        let rt = MemoryType::from_raw(0);
-        assert_eq!(rt, MemoryType::Usable, "from_raw(0) gives Usable, not DeviceMemory");
+    fn memory_type_available_alias_is_allocatable_but_device_memory_is_not() {
+        assert!(MemoryType::Available.is_available());
+        assert_eq!(MemoryType::Available.to_raw(), 0);
+        assert_eq!(MemoryType::Available.try_to_raw(), Some(0));
+        assert!(!MemoryType::Available.is_unknown());
+        assert!(!MemoryType::Available.is_reclaimable());
+
+        // DeviceMemory is a known, explicitly non-allocatable category even
+        // though it has no standard Limine raw discriminant.
+        let device = MemoryType::DeviceMemory;
+        assert!(
+            !device.is_available(),
+            "DeviceMemory must never be allocatable"
+        );
+        assert!(!device.is_reclaimable());
+        assert!(
+            !device.is_unknown(),
+            "DeviceMemory is known, not Unknown(raw)"
+        );
+        assert!(!MemoryType::Reserved.is_available());
+        assert!(!MemoryType::AcpiNvs.is_available());
+        assert!(!MemoryType::BadMemory.is_available());
+        assert!(!MemoryType::ExecutableAndModules.is_available());
+        assert!(!MemoryType::Framebuffer.is_available());
+        assert!(!MemoryType::ReservedMapped.is_available());
+        assert!(!MemoryType::Unknown(42).is_available());
+    }
+
+    #[test]
+    fn memory_type_discriminant_conversion_distinguishes_device_memory() {
+        let all_known = [
+            (MemoryType::Usable, Some(0)),
+            (MemoryType::Reserved, Some(1)),
+            (MemoryType::AcpiReclaimable, Some(2)),
+            (MemoryType::AcpiNvs, Some(3)),
+            (MemoryType::BadMemory, Some(4)),
+            (MemoryType::BootloaderReclaimable, Some(5)),
+            (MemoryType::ExecutableAndModules, Some(6)),
+            (MemoryType::Framebuffer, Some(7)),
+            (MemoryType::ReservedMapped, Some(8)),
+            (MemoryType::Available, Some(0)),
+            (MemoryType::Unknown(42), Some(42)),
+        ];
+        for (ty, expected) in all_known {
+            assert_eq!(ty.try_to_raw(), expected);
+            assert_eq!(ty.to_raw(), expected.unwrap());
+        }
+        let device = MemoryType::DeviceMemory;
+        assert_eq!(device.try_to_raw(), None);
+        // Legacy raw conversion cannot represent DeviceMemory; callers that
+        // need type safety must use try_to_raw().
+        assert_eq!(device.to_raw(), 0);
+        assert_ne!(MemoryType::from_raw(0), MemoryType::DeviceMemory);
+
+        // Only known non-available categories are reclaimable.
+        for ty in [
+            MemoryType::AcpiReclaimable,
+            MemoryType::BootloaderReclaimable,
+        ] {
+            assert!(ty.is_reclaimable());
+            assert!(!ty.is_available());
+        }
+        for ty in [
+            MemoryType::Usable,
+            MemoryType::Available,
+            MemoryType::Reserved,
+            MemoryType::AcpiNvs,
+            MemoryType::BadMemory,
+            MemoryType::ExecutableAndModules,
+            MemoryType::Framebuffer,
+            MemoryType::ReservedMapped,
+            MemoryType::DeviceMemory,
+            MemoryType::Unknown(7),
+        ] {
+            assert!(!ty.is_reclaimable(), "{ty:?} unexpectedly reclaimable");
+        }
     }
 }

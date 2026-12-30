@@ -1,2047 +1,3575 @@
-﻿//! # Auralis OS Host Test Suite
+//! # Auralis OS Host Test Suite
 //!
 //! Host tests for the exact production frame allocator and four-level x86_64
 //! paging algorithms exported by `auralis-memory`.
 //!
-//! This crate supplies only a `std`/`Vec`-based [`PhysicalMemory`] backend and
-//! test fixtures. It intentionally contains no allocator or paging algorithm
-//! of its own: frame allocation, memory-map initialization, page-table
-//! traversal, mapping, unmapping, reclamation, and address translation all
-//! execute the shared `auralis-memory` code directly.
-//!
-//! # Warning
-//!
-//! This crate uses `panic = "unwind"` by default (the workspace default),
-//! allowing normal Rust unwind semantics for host tests. Do not set
-//! `panic = "abort"` on the test crate's profile.
-//! #![warn(unused_crate_roots)]
+//! This crate supplies only a `std`/`Vec`-based [`PhysicalMemory`] backend,
+//! fixture builders, and a deterministic per-operation failure controller. It
+//! contains no paging or allocation algorithm of its own: page-table traversal,
+//! mapping, unmapping, reclamation, rollback, and address translation all run
+//! the shared `auralis-memory` implementation directly.
 
-use std::ops::Range;
+// The plain library target only hosts the test harness; its helpers and test
+// imports are exercised by `cargo test`/`cargo check --tests`, not by a
+// non-test library consumer.
+#![cfg_attr(not(test), allow(dead_code, unused_imports))]
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use auralis_memory::{
-    address::{is_phys_aligned, PhysAddr},
-    backend::{read_pte_checked, write_pte_checked, MemoryAccessError, PhysicalMemory},
-    page_table::{is_mapped, map_page, map_range, translate_address, unmap_page, unmap_range},
-    types::MemoryType,
+    address::{is_phys_aligned, PhysAddr, VirtAddr, MAX_PHYS_ADDR, PAGE_SIZE},
+    backend::{MemoryAccessError, PhysicalMemory},
+    frame_allocator::{FrameAllocator, FrameSource},
+    memory_map::MemoryRegion,
+    page_table::{
+        is_mapped, map_page, map_range, translate_address, unmap_page, unmap_range, CleanupKind,
+        PagingError, PagingErrorKind,
+    },
+    pte::{Pte, PteFlags, PTE_PAGE_SIZE},
+    types::{pd_index, pdpt_index, pml4_index, pt_index, AllocError, MemoryType},
 };
 
-/// Test constants shared across the test module.
+/// Number of frames in the host backing store and test allocator.
 const TEST_FRAMES: usize = 64;
-const TEST_PAGES: usize = 64;
-const PAGE_SIZE: usize = 4096;
 
-/// A failure-injecting backend that can simulate various failure modes for
-/// stress-testing the `auralis-memory` paging and allocator algorithms.
-/// Injected failures are driven by a `FailureInjector` embedded in the backend
-/// state. Each failure type can be enabled/disabled and the frame/index at
-/// which it triggers is configurable. This allows tests to verify that the
-/// production algorithms properly roll back, propagate errors, and maintain
-/// consistent state even when the backend misbehaves.
-#[derive(Debug, Clone, Copy, Default)]
-struct FailureInjector {
-    /// Simulate allocation failure on the Nth allocation.
-    allocate_failure: bool,
-    allocate_failure_at: usize,
-    /// Simulate read failure on the Nth read.
-    read_failure: bool,
-    read_failure_at: usize,
-    /// Simulate write failure on the Nth write.
-    write_failure: bool,
-    write_failure_at: usize,
-    /// Simulate free/failure on the Nth free.
-    free_failure: bool,
-    free_failure_at: usize,
-    /// Simulate zero-frame failure on the Nth zero.
-    zero_failure: bool,
-    zero_failure_at: usize,
-    /// Track how many operations have occurred.
-    failure_counter: usize,
+/// Page-size (PS) / 4 KiB PAT bit at bit 7.
+const BIT7: usize = 1 << 7;
+/// Huge-page PAT bit at bit 12.
+const PAT_HUGE_BIT: usize = 1 << 12;
+
+/// Standard 4 KiB fixture addresses with non-zero page offsets.
+const VADDR_4K_PAGE: usize = 0x0000_0000_0040_1000;
+const VADDR_4K_OFFSET: usize = 0x345;
+const VADDR_4K: usize = VADDR_4K_PAGE + VADDR_4K_OFFSET;
+const PADDR_4K_BASE: usize = 0x0000_0000_0030_0000;
+
+/// Standard 2 MiB fixture addresses with a non-zero offset inside the page.
+const VADDR_2M_OFFSET: usize = 0x0001_2345;
+const VADDR_2M: usize = 0x0000_0040_0020_0000 + VADDR_2M_OFFSET;
+const PADDR_2M_BASE: usize = 0x0000_0040_0000_0000;
+
+/// Standard 1 GiB fixture addresses with a non-zero offset inside the page.
+const VADDR_1G_OFFSET: usize = 0x1234_5000;
+const VADDR_1G: usize = 0x0000_0010_0000_0000 + VADDR_1G_OFFSET;
+const PADDR_1G_BASE: usize = 0x0000_0040_0000_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureOp {
+    Allocate,
+    Read,
+    Write,
+    Zero,
+    Release,
 }
 
-/// Host-only physical-memory backend backed by a `Vec<u8>`.
-/// Page tables and zero-page operations are serviced from this buffer. The
-/// production crate has no dependency on `Vec` or this backend.
+#[derive(Debug, Clone)]
+struct OperationFailure {
+    fail_at: Option<usize>,
+    attempts: usize,
+    successes: usize,
+    triggered: bool,
+    successful_before_failure: Option<usize>,
+}
+
+impl OperationFailure {
+    fn new() -> Self {
+        Self {
+            fail_at: None,
+            attempts: 0,
+            successes: 0,
+            triggered: false,
+            successful_before_failure: None,
+        }
+    }
+
+    /// Count this attempt and report whether it is the configured failure.
+    ///
+    /// `fail_at == Some(0)` fails the first matching operation, `Some(1)`
+    /// allows one success and fails the second, and so on. A configured
+    /// failure fires once and records how many operations succeeded before it;
+    /// later operations of the same kind succeed normally, which allows tests
+    /// to exercise forward failure and later cleanup independently.
+    fn attempt(&mut self) -> bool {
+        let index = self.attempts;
+        self.attempts += 1;
+        if !self.triggered && self.fail_at == Some(index) {
+            self.triggered = true;
+            self.successful_before_failure = Some(self.successes);
+            true
+        } else {
+            self.successes += 1;
+            false
+        }
+    }
+}
+
 #[derive(Debug)]
-pub struct FailingHostPhysicalMemory {
-    memory: Vec<u8>,
-    size: usize,
-    injector: FailureInjector,
-    failure_counter: usize,
+struct FailureState {
+    allocate: OperationFailure,
+    read: OperationFailure,
+    write: OperationFailure,
+    zero: OperationFailure,
+    release: OperationFailure,
+    read_error: MemoryAccessError,
+    write_error: MemoryAccessError,
+    zero_error: MemoryAccessError,
+    release_error: AllocError,
+    last_failed: Option<FailureOp>,
+    triggered_ops: Vec<FailureOp>,
 }
 
-impl FailingHostPhysicalMemory {
-    /// Create a page-aligned host physical-memory buffer.
-    pub fn new(size: usize, injector: Option<FailureInjector>) -> Result<Self, MemoryAccessError> {
-        let injector = injector.unwrap_or(FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        });
-        let size_check = size.next_power_of_two();
-        Ok(Self {
-            memory: vec![0u8; size_check],
-            size,
-            injector,
-            failure_counter: 0,
-        })
-    }
-
-    /// Reset all injected failures to disabled state and reset the counter.
-    pub fn reset(&mut self) {
-        self.failure_counter = 0;
-    }
-
-    fn checked_range(&self, addr: usize, len: usize) -> Result<Range<usize>, MemoryAccessError> {
-        let end = addr.checked_add(len).ok_or(MemoryAccessError::Overflow)?;
-        if end > self.size {
-            return Err(MemoryAccessError::OutOfBounds);
+impl FailureState {
+    fn new() -> Self {
+        Self {
+            allocate: OperationFailure::new(),
+            read: OperationFailure::new(),
+            write: OperationFailure::new(),
+            zero: OperationFailure::new(),
+            release: OperationFailure::new(),
+            // Distinct backend errors make it observable that production
+            // propagates the exact failure from the responsible operation.
+            read_error: MemoryAccessError::OutOfBounds,
+            write_error: MemoryAccessError::Overflow,
+            zero_error: MemoryAccessError::Unaligned,
+            release_error: AllocError::OutOfBounds,
+            last_failed: None,
+            triggered_ops: Vec::new(),
         }
-        Ok(addr..end)
     }
 
-    /// Read a 64-bit little-endian value from an 8-byte-aligned address.
-    pub fn read_u64(&self, addr: usize) -> Result<u64, MemoryAccessError> {
+    fn operation(&self, op: FailureOp) -> &OperationFailure {
+        match op {
+            FailureOp::Allocate => &self.allocate,
+            FailureOp::Read => &self.read,
+            FailureOp::Write => &self.write,
+            FailureOp::Zero => &self.zero,
+            FailureOp::Release => &self.release,
+        }
+    }
+
+    fn operation_mut(&mut self, op: FailureOp) -> &mut OperationFailure {
+        match op {
+            FailureOp::Allocate => &mut self.allocate,
+            FailureOp::Read => &mut self.read,
+            FailureOp::Write => &mut self.write,
+            FailureOp::Zero => &mut self.zero,
+            FailureOp::Release => &mut self.release,
+        }
+    }
+
+    fn reset_operations(&mut self) {
+        self.allocate = OperationFailure::new();
+        self.read = OperationFailure::new();
+        self.write = OperationFailure::new();
+        self.zero = OperationFailure::new();
+        self.release = OperationFailure::new();
+        self.last_failed = None;
+        self.triggered_ops.clear();
+    }
+}
+
+/// Deterministic, per-operation failure controller shared by the host memory
+/// backend and host frame source.
+#[derive(Debug, Clone)]
+struct FailureController {
+    state: Rc<RefCell<FailureState>>,
+}
+
+impl FailureController {
+    fn new() -> Self {
+        Self {
+            state: Rc::new(RefCell::new(FailureState::new())),
+        }
+    }
+
+    /// Clear all counters/triggers and arm the given operation failure indices.
+    fn arm(&self, failures: &[(FailureOp, usize)]) {
+        let mut state = self.state.borrow_mut();
+        state.reset_operations();
+        for &(op, index) in failures {
+            state.operation_mut(op).fail_at = Some(index);
+        }
+    }
+
+    fn attempt(&self, op: FailureOp) -> bool {
+        let mut state = self.state.borrow_mut();
+        let failed = state.operation_mut(op).attempt();
+        if failed {
+            state.last_failed = Some(op);
+            state.triggered_ops.push(op);
+        }
+        failed
+    }
+
+    fn operation(&self, op: FailureOp) -> OperationFailure {
+        self.state.borrow().operation(op).clone()
+    }
+
+    fn last_failed(&self) -> Option<FailureOp> {
+        self.state.borrow().last_failed
+    }
+
+    fn triggered_ops(&self) -> Vec<FailureOp> {
+        self.state.borrow().triggered_ops.clone()
+    }
+
+    fn read_error(&self) -> MemoryAccessError {
+        self.state.borrow().read_error
+    }
+
+    fn write_error(&self) -> MemoryAccessError {
+        self.state.borrow().write_error
+    }
+
+    fn zero_error(&self) -> MemoryAccessError {
+        self.state.borrow().zero_error
+    }
+
+    fn release_error(&self) -> AllocError {
+        self.state.borrow().release_error
+    }
+}
+
+/// Host-only physical memory backed by a zero-initialized byte buffer.
+///
+/// Production paging code accesses this only through [`PhysicalMemory`].
+/// Setup helpers write fixtures directly so fixture construction does not
+/// consume controller operation counts.
+#[derive(Debug)]
+struct TestPhysicalMemory {
+    bytes: Vec<u8>,
+    controller: FailureController,
+}
+
+impl TestPhysicalMemory {
+    fn new(controller: FailureController) -> Self {
+        Self {
+            bytes: vec![0u8; TEST_FRAMES * PAGE_SIZE],
+            controller,
+        }
+    }
+
+    fn raw_read_u64(&self, addr: usize) -> Result<u64, MemoryAccessError> {
         if addr % 8 != 0 {
             return Err(MemoryAccessError::Unaligned);
         }
-        let range = self.checked_range(addr, 8)?;
+        let end = addr.checked_add(8).ok_or(MemoryAccessError::Overflow)?;
+        if end > self.bytes.len() {
+            return Err(MemoryAccessError::OutOfBounds);
+        }
         let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&self.memory[range]);
+        bytes.copy_from_slice(&self.bytes[addr..end]);
         Ok(u64::from_le_bytes(bytes))
     }
 
-    /// Write a 64-bit little-endian value to an 8-byte-aligned address.
-    pub fn write_u64(&mut self, addr: usize, value: u64) -> Result<(), MemoryAccessError> {
+    fn raw_write_u64(&mut self, addr: usize, value: u64) -> Result<(), MemoryAccessError> {
         if addr % 8 != 0 {
             return Err(MemoryAccessError::Unaligned);
         }
-        let range = self.checked_range(addr, 8)?;
-        self.memory[range].copy_from_slice(&value.to_le_bytes());
+        let end = addr.checked_add(8).ok_or(MemoryAccessError::Overflow)?;
+        if end > self.bytes.len() {
+            return Err(MemoryAccessError::OutOfBounds);
+        }
+        self.bytes[addr..end].copy_from_slice(&value.to_le_bytes());
         Ok(())
     }
 
-    /// Read from a physical address as bytes.
-    pub fn read_phys(&self, addr: usize, bytes: &mut [u8]) -> Result<(), MemoryAccessError> {
-        let range = self.checked_range(addr, bytes.len())?;
-        bytes.copy_from_slice(&self.memory[range]);
-        Ok(())
+    fn setup_zero_frame(&mut self, frame: PhysAddr) {
+        assert!(is_phys_aligned(frame), "table frame must be aligned");
+        let start = frame.0;
+        let end = start
+            .checked_add(PAGE_SIZE)
+            .expect("frame address overflow");
+        assert!(
+            end <= self.bytes.len(),
+            "table frame {:#x} lies outside fixture backing store",
+            frame.0
+        );
+        self.bytes[start..end].fill(0);
     }
 
-    /// Write to a physical address from bytes.
-    pub fn write_phys(&mut self, addr: usize, bytes: &[u8]) -> Result<(), MemoryAccessError> {
-        let range = self.checked_range(addr, bytes.len())?;
-        self.memory[range].copy_from_slice(bytes);
-        Ok(())
+    fn setup_write_entry(&mut self, table: PhysAddr, index: usize, entry: Pte) {
+        assert!(is_phys_aligned(table), "table frame must be aligned");
+        assert!(index < 512, "page-table index out of range");
+        let addr = table.0 + index * 8;
+        self.raw_write_u64(addr, entry.raw as u64)
+            .expect("fixture entry write must stay in bounds");
+    }
+
+    fn setup_write_raw(&mut self, table: PhysAddr, index: usize, raw: usize) {
+        self.setup_write_entry(table, index, Pte::from_raw(raw));
+    }
+
+    fn setup_read_raw(&self, table: PhysAddr, index: usize) -> usize {
+        assert!(is_phys_aligned(table), "table frame must be aligned");
+        assert!(index < 512, "page-table index out of range");
+        self.raw_read_u64(table.0 + index * 8)
+            .expect("fixture entry read must stay in bounds") as usize
+    }
+
+    fn count_nonzero_entries(&self, table: PhysAddr) -> usize {
+        (0..512)
+            .filter(|&index| self.setup_read_raw(table, index) != 0)
+            .count()
     }
 }
 
-impl PhysicalMemory for FailingHostPhysicalMemory {
+impl PhysicalMemory for TestPhysicalMemory {
     fn read_u64_phys(&self, addr: PhysAddr) -> Result<u64, MemoryAccessError> {
-        if addr.0 % 8 != 0 {
-            return Err(MemoryAccessError::Unaligned);
+        if self.controller.attempt(FailureOp::Read) {
+            return Err(self.controller.read_error());
         }
-        // Physical address is a byte offset; the memory buffer is byte-addressed.
-        let byte_offset = addr.0;
-        let range = byte_offset..byte_offset + 8;
-        if range.end > self.memory.len() {
-            return Err(MemoryAccessError::OutOfBounds);
-        }
-        // Inject read failure if enabled.
-        let counter = self.failure_counter;
-        if self.injector.read_failure && counter >= self.injector.read_failure_at {
-            return Err(MemoryAccessError::OutOfBounds); // reuse error to signal failure
-        }
-        let bytes: [u8; 8] = self.memory[range]
-            .try_into()
-            .map_err(|_| MemoryAccessError::OutOfBounds)?;
-        Ok(u64::from_le_bytes(bytes))
+        self.raw_read_u64(addr.0)
     }
 
     fn write_u64_phys(&mut self, addr: PhysAddr, value: u64) -> Result<(), MemoryAccessError> {
-        if addr.0 % 8 != 0 {
+        if self.controller.attempt(FailureOp::Write) {
+            return Err(self.controller.write_error());
+        }
+        self.raw_write_u64(addr.0, value)
+    }
+
+    fn zero_frame(&mut self, frame: PhysAddr) -> Result<(), MemoryAccessError> {
+        if self.controller.attempt(FailureOp::Zero) {
+            return Err(self.controller.zero_error());
+        }
+        if !is_phys_aligned(frame) {
             return Err(MemoryAccessError::Unaligned);
         }
-        // Physical address is a byte offset; the memory buffer is byte-addressed.
-        let byte_offset = addr.0;
-        let range = byte_offset..byte_offset + 8;
-        if range.end > self.memory.len() {
+        let end = frame
+            .0
+            .checked_add(PAGE_SIZE)
+            .ok_or(MemoryAccessError::Overflow)?;
+        if end > self.bytes.len() {
             return Err(MemoryAccessError::OutOfBounds);
         }
-        // Inject write failure if enabled.
-        let counter = self.failure_counter;
-        if self.injector.write_failure && counter >= self.injector.write_failure_at {
-            return Err(MemoryAccessError::OutOfBounds); // signal failure
-        }
-        self.memory[range].copy_from_slice(&value.to_le_bytes());
+        self.bytes[frame.0..end].fill(0);
         Ok(())
     }
 }
 
-/// Test allocator backend that tracks frame allocations/frees for
-/// stress-testing the `auralis-memory` paging and allocator algorithms.
-/// Does NOT own a PhysicalMemory; tests manage physical memory separately.
+/// Host frame source wrapping the production [`FrameAllocator`] with
+/// deterministic failure injection. Ownership and allocation accounting live
+/// in the production allocator; the wrapper only adds test-only fault control
+/// and double-free observation.
 #[derive(Debug)]
-pub struct TestAllocator {
-    frames: Vec<PhysAddr>,
-    frames_allocated: usize,
-    failure_injector: FailureInjector,
+struct TestFrameAllocator {
+    inner: FrameAllocator<1>,
+    controller: FailureController,
+    double_free_attempts: usize,
+    invalid_allocate_at: Option<(usize, PhysAddr)>,
+    allocate_calls: usize,
 }
 
-impl TestAllocator {
-    /// Create a new test allocator with the given number of test frames.
-    pub fn new(test_frames: usize, failure_injector: Option<FailureInjector>) -> Self {
+impl TestFrameAllocator {
+    fn new(controller: FailureController) -> Self {
         Self {
-            frames: Vec::new(),
-            frames_allocated: 0,
-            failure_injector: failure_injector.unwrap_or(FailureInjector {
-                allocate_failure: false,
-                allocate_failure_at: usize::MAX,
-                read_failure: false,
-                read_failure_at: usize::MAX,
-                write_failure: false,
-                write_failure_at: usize::MAX,
-                free_failure: false,
-                free_failure_at: usize::MAX,
-                zero_failure: false,
-                zero_failure_at: usize::MAX,
-                failure_counter: 0,
-            }),
+            inner: FrameAllocator::new(TEST_FRAMES).expect("test allocator capacity fits"),
+            controller,
+            double_free_attempts: 0,
+            invalid_allocate_at: None,
+            allocate_calls: 0,
         }
     }
 
-    /// Allocate a frame (simulating frame_allocator::allocate).
-    pub fn allocate_frame(&mut self) -> Result<PhysAddr, MemoryAccessError> {
-        if self.failure_injector.allocate_failure
-            && self.failure_injector.failure_counter >= self.failure_injector.allocate_failure_at
-        {
-            return Err(MemoryAccessError::OutOfBounds);
-        }
-        let frame = PhysAddr(0x1000 * self.frames.len());
-        self.frames.push(frame);
-        self.frames_allocated += 1;
-        self.failure_injector.failure_counter += 1;
-        Ok(frame)
+    /// Return `frame` on the zero-based wrapper allocation call `call_index`
+    /// without consuming a production allocator frame. This exercises the
+    /// production invalid-frame cleanup path with real allocator frees.
+    fn inject_invalid_frame(&mut self, call_index: usize, frame: PhysAddr) {
+        self.invalid_allocate_at = Some((call_index, frame));
     }
 
-    /// Free a frame (simulating frame_allocator::deallocate).
-    pub fn free_frame(&mut self, frame: PhysAddr) -> Result<(), MemoryAccessError> {
-        if self.failure_injector.free_failure
-            && self.failure_injector.failure_counter >= self.failure_injector.free_failure_at
-        {
-            return Err(MemoryAccessError::OutOfBounds);
-        }
-        if let Some(pos) = self.frames.iter().position(|f| *f == frame) {
-            self.frames.remove(pos);
-        }
-        self.frames_allocated -= 1;
-        self.failure_injector.failure_counter += 1;
-        Ok(())
+    /// Allocate a frame during fixture setup, bypassing injection counters.
+    fn allocate_setup(&mut self) -> PhysAddr {
+        self.inner
+            .allocate_phys_frame()
+            .expect("fixture frame capacity exhausted")
     }
 
-    /// Zero a frame (simulating zeroing physical memory).
-    pub fn zero_frame(&mut self, frame: PhysAddr) -> Result<(), MemoryAccessError> {
-        if self.failure_injector.zero_failure
-            && self.failure_injector.failure_counter >= self.failure_injector.zero_failure_at
-        {
-            return Err(MemoryAccessError::OutOfBounds);
-        }
-        self.failure_injector.failure_counter += 1;
-        Ok(())
+    /// Number of frames currently owned (allocated by the production
+    /// allocator's independent accounting).
+    fn owned_count(&self) -> usize {
+        self.inner.total_frame_count() - self.inner.free_frame_count()
     }
 
-    /// Get the current failure counter value.
-    pub fn failure_count(&self) -> usize {
-        self.failure_injector.failure_counter
+    /// Query the production allocator's allocation bit for a frame.
+    fn is_owned(&self, frame: PhysAddr) -> bool {
+        if !is_phys_aligned(frame) {
+            return false;
+        }
+        let index = frame.0 / PAGE_SIZE;
+        index < self.inner.total_frame_count() && self.inner.is_frame_allocated(index)
+    }
+
+    fn free_frame_count(&self) -> usize {
+        self.inner.free_frame_count()
     }
 }
 
-impl auralis_memory::frame_allocator::FrameSource for TestAllocator {
+impl FrameSource for TestFrameAllocator {
     fn allocate_phys_frame(&mut self) -> Option<PhysAddr> {
-        self.allocate_frame().ok()
+        let call_index = self.allocate_calls;
+        self.allocate_calls += 1;
+        if self.controller.attempt(FailureOp::Allocate) {
+            return None;
+        }
+        if let Some((index, frame)) = self.invalid_allocate_at {
+            if index == call_index {
+                return Some(frame);
+            }
+        }
+        self.inner.allocate_phys_frame()
     }
 
-    fn free_phys_frame(&mut self, frame: PhysAddr) -> Result<(), auralis_memory::AllocError> {
-        self.free_frame(frame)
-            .map_err(|_| auralis_memory::AllocError::OutOfBounds)
+    fn free_phys_frame(&mut self, frame: PhysAddr) -> Result<(), AllocError> {
+        if self.controller.attempt(FailureOp::Release) {
+            return Err(self.controller.release_error());
+        }
+        let result = self.inner.free_phys_frame(frame);
+        if result == Err(AllocError::DoubleFree) {
+            self.double_free_attempts += 1;
+        }
+        result
     }
 }
 
-/// PhysAddr has no methods beyond the Debug derived trait.
-/// Use PhysAddr::new() or PhysAddr(addr) to create frames.
+struct TestHarness {
+    memory: TestPhysicalMemory,
+    allocator: TestFrameAllocator,
+    controller: FailureController,
+    root: PhysAddr,
+}
 
-/// A test module with comprehensive tests for the memory mapping and
-/// translation algorithms.
+impl TestHarness {
+    fn new() -> Self {
+        let controller = FailureController::new();
+        let mut memory = TestPhysicalMemory::new(controller.clone());
+        let mut allocator = TestFrameAllocator::new(controller.clone());
+        let root = allocator.allocate_setup();
+        memory.setup_zero_frame(root);
+        Self {
+            memory,
+            allocator,
+            controller,
+            root,
+        }
+    }
+
+    fn allocate_table(&mut self) -> PhysAddr {
+        let frame = self.allocator.allocate_setup();
+        self.memory.setup_zero_frame(frame);
+        frame
+    }
+}
+
+fn link_flags() -> PteFlags {
+    let mut flags = PteFlags::empty();
+    flags.present = true;
+    flags.writable = true;
+    flags.user = true;
+    flags
+}
+
+fn link_entry(frame: PhysAddr) -> Pte {
+    Pte::from_phys(frame, link_flags()).expect("valid table frame for link")
+}
+
+fn leaf_flags() -> PteFlags {
+    PteFlags::kernel_rw()
+}
+
+struct FourKibFixture {
+    pdpt: PhysAddr,
+    pd: PhysAddr,
+    pt: PhysAddr,
+}
+
+fn setup_four_kib(
+    harness: &mut TestHarness,
+    vaddr: usize,
+    paddr: usize,
+    extra_bits: usize,
+) -> FourKibFixture {
+    let pdpt = harness.allocate_table();
+    let pd = harness.allocate_table();
+    let pt = harness.allocate_table();
+    harness
+        .memory
+        .setup_write_entry(harness.root, pml4_index(vaddr), link_entry(pdpt));
+    harness
+        .memory
+        .setup_write_entry(pdpt, pdpt_index(vaddr), link_entry(pd));
+    harness
+        .memory
+        .setup_write_entry(pd, pd_index(vaddr), link_entry(pt));
+    let leaf = Pte::from_phys(PhysAddr(paddr), leaf_flags()).expect("valid 4 KiB leaf base");
+    harness
+        .memory
+        .setup_write_entry(pt, pt_index(vaddr), Pte::from_raw(leaf.raw | extra_bits));
+    FourKibFixture { pdpt, pd, pt }
+}
+
+struct TwoMibFixture {
+    pdpt: PhysAddr,
+    pd: PhysAddr,
+}
+
+fn setup_two_mib(
+    harness: &mut TestHarness,
+    vaddr: usize,
+    paddr_base: usize,
+    extra_bits: usize,
+) -> TwoMibFixture {
+    assert_eq!(
+        paddr_base & ((1 << 21) - 1),
+        0,
+        "2 MiB base must be aligned"
+    );
+    let pdpt = harness.allocate_table();
+    let pd = harness.allocate_table();
+    harness
+        .memory
+        .setup_write_entry(harness.root, pml4_index(vaddr), link_entry(pdpt));
+    harness
+        .memory
+        .setup_write_entry(pdpt, pdpt_index(vaddr), link_entry(pd));
+    let leaf = Pte::from_phys(PhysAddr(paddr_base), leaf_flags()).expect("valid 2 MiB leaf base");
+    harness.memory.setup_write_entry(
+        pd,
+        pd_index(vaddr),
+        Pte::from_raw(leaf.raw | PTE_PAGE_SIZE | extra_bits),
+    );
+    TwoMibFixture { pdpt, pd }
+}
+
+struct OneGibFixture {
+    pdpt: PhysAddr,
+}
+
+fn setup_one_gib(
+    harness: &mut TestHarness,
+    vaddr: usize,
+    paddr_base: usize,
+    extra_bits: usize,
+) -> OneGibFixture {
+    assert_eq!(
+        paddr_base & ((1 << 30) - 1),
+        0,
+        "1 GiB base must be aligned"
+    );
+    let pdpt = harness.allocate_table();
+    harness
+        .memory
+        .setup_write_entry(harness.root, pml4_index(vaddr), link_entry(pdpt));
+    let leaf = Pte::from_phys(PhysAddr(paddr_base), leaf_flags()).expect("valid 1 GiB leaf base");
+    harness.memory.setup_write_entry(
+        pdpt,
+        pdpt_index(vaddr),
+        Pte::from_raw(leaf.raw | PTE_PAGE_SIZE | extra_bits),
+    );
+    OneGibFixture { pdpt }
+}
+
+/// Rebuild a fresh complete 4 KiB hierarchy for each bit and verify the
+/// baseline translates before toggling the reserved bit.
+fn assert_4k_reserved_bit_rejected(bit: usize) {
+    let mut harness = TestHarness::new();
+    let fixture = setup_four_kib(&mut harness, VADDR_4K, PADDR_4K_BASE, 0);
+    let expected = PADDR_4K_BASE + VADDR_4K_OFFSET;
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+        Some(PhysAddr(expected)),
+        "baseline 4 KiB translation failed for bit {bit}"
+    );
+    let pdpt_link = harness
+        .memory
+        .setup_read_raw(harness.root, pml4_index(VADDR_4K));
+    let pd_link = harness
+        .memory
+        .setup_read_raw(fixture.pdpt, pdpt_index(VADDR_4K));
+    let pt_link = harness
+        .memory
+        .setup_read_raw(fixture.pd, pd_index(VADDR_4K));
+    let leaf = harness
+        .memory
+        .setup_read_raw(fixture.pt, pt_index(VADDR_4K));
+
+    let mask = 1usize << bit;
+    harness
+        .memory
+        .setup_write_raw(harness.root, pml4_index(VADDR_4K), pdpt_link | mask);
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+        None,
+        "4 KiB PML4 link reserved bit {bit} was not rejected"
+    );
+    harness
+        .memory
+        .setup_write_raw(harness.root, pml4_index(VADDR_4K), pdpt_link);
+    harness
+        .memory
+        .setup_write_raw(fixture.pdpt, pdpt_index(VADDR_4K), pd_link | mask);
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+        None,
+        "4 KiB PDPT link reserved bit {bit} was not rejected"
+    );
+    harness
+        .memory
+        .setup_write_raw(fixture.pdpt, pdpt_index(VADDR_4K), pd_link);
+    harness
+        .memory
+        .setup_write_raw(fixture.pd, pd_index(VADDR_4K), pt_link | mask);
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+        None,
+        "4 KiB PD link reserved bit {bit} was not rejected"
+    );
+    harness
+        .memory
+        .setup_write_raw(fixture.pd, pd_index(VADDR_4K), pt_link);
+    harness
+        .memory
+        .setup_write_raw(fixture.pt, pt_index(VADDR_4K), leaf | mask);
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+        None,
+        "4 KiB leaf reserved bit {bit} was not rejected"
+    );
+}
+
+fn assert_2m_reserved_bit_rejected(bit: usize) {
+    let mut harness = TestHarness::new();
+    let fixture = setup_two_mib(&mut harness, VADDR_2M, PADDR_2M_BASE, PAT_HUGE_BIT);
+    let expected = PADDR_2M_BASE + VADDR_2M_OFFSET;
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_2M), &harness.memory),
+        Some(PhysAddr(expected)),
+        "baseline 2 MiB translation failed for bit {bit}"
+    );
+    let huge = harness
+        .memory
+        .setup_read_raw(fixture.pd, pd_index(VADDR_2M));
+
+    let mask = 1usize << bit;
+    // Bits 13..20 are reserved only in the 2 MiB huge PDE; in PML4/PDPT
+    // link entries they are valid physical-address bits. High reserved bits
+    // 52..62 are reserved in every entry.
+    if bit >= 52 {
+        let pdpt_link = harness
+            .memory
+            .setup_read_raw(harness.root, pml4_index(VADDR_2M));
+        let pd_link = harness
+            .memory
+            .setup_read_raw(fixture.pdpt, pdpt_index(VADDR_2M));
+        harness
+            .memory
+            .setup_write_raw(harness.root, pml4_index(VADDR_2M), pdpt_link | mask);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_2M), &harness.memory),
+            None,
+            "2 MiB PML4 link reserved bit {bit} was not rejected"
+        );
+        harness
+            .memory
+            .setup_write_raw(harness.root, pml4_index(VADDR_2M), pdpt_link);
+        harness
+            .memory
+            .setup_write_raw(fixture.pdpt, pdpt_index(VADDR_2M), pd_link | mask);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_2M), &harness.memory),
+            None,
+            "2 MiB PDPT link reserved bit {bit} was not rejected"
+        );
+        harness
+            .memory
+            .setup_write_raw(fixture.pdpt, pdpt_index(VADDR_2M), pd_link);
+    }
+    harness
+        .memory
+        .setup_write_raw(fixture.pd, pd_index(VADDR_2M), huge | mask);
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_2M), &harness.memory),
+        None,
+        "2 MiB huge PDE reserved bit {bit} was not rejected"
+    );
+}
+
+fn assert_1g_reserved_bit_rejected(bit: usize) {
+    let mut harness = TestHarness::new();
+    let fixture = setup_one_gib(&mut harness, VADDR_1G, PADDR_1G_BASE, PAT_HUGE_BIT);
+    let expected = PADDR_1G_BASE + VADDR_1G_OFFSET;
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_1G), &harness.memory),
+        Some(PhysAddr(expected)),
+        "baseline 1 GiB translation failed for bit {bit}"
+    );
+    let huge = harness
+        .memory
+        .setup_read_raw(fixture.pdpt, pdpt_index(VADDR_1G));
+
+    let mask = 1usize << bit;
+    // Bits 13..29 are reserved only in the 1 GiB huge PDPTE; in the PML4
+    // link entry they are valid physical-address bits. High reserved bits
+    // 52..62 are reserved in every entry.
+    if bit >= 52 {
+        let pdpt_link = harness
+            .memory
+            .setup_read_raw(harness.root, pml4_index(VADDR_1G));
+        harness
+            .memory
+            .setup_write_raw(harness.root, pml4_index(VADDR_1G), pdpt_link | mask);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_1G), &harness.memory),
+            None,
+            "1 GiB PML4 link reserved bit {bit} was not rejected"
+        );
+        harness
+            .memory
+            .setup_write_raw(harness.root, pml4_index(VADDR_1G), pdpt_link);
+    }
+    harness
+        .memory
+        .setup_write_raw(fixture.pdpt, pdpt_index(VADDR_1G), huge | mask);
+    assert_eq!(
+        translate_address(harness.root, VirtAddr(VADDR_1G), &harness.memory),
+        None,
+        "1 GiB huge PDPTE reserved bit {bit} was not rejected"
+    );
+}
+
 mod tests {
     use super::*;
-    use auralis_memory::page_table::{is_mapped, translate_address, unmap_page, unmap_range};
-    use auralis_memory::pte::PteFlags;
-    use auralis_memory::VirtAddr;
+
+    // --- Translation and page-size/PAT/reserved-bit tests ---
 
     #[test]
-    fn test_basic_map_and_translate() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let result = map_page(
-            root,
-            VirtAddr(vaddr),
-            PhysAddr(paddr),
-            PteFlags::kernel_rw(),
-            &mut phys_mem,
-            &mut allocator,
-        );
-        assert!(
-            result.is_ok(),
-            "map_page should succeed: {:?}",
-            result.err()
-        );
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(translated.is_some(), "translate_address should succeed");
+    fn translate_four_kib_hierarchy_and_pat_bit7() {
+        let mut harness = TestHarness::new();
+        let fixture = setup_four_kib(&mut harness, VADDR_4K, PADDR_4K_BASE, 0);
+        let expected = PhysAddr(PADDR_4K_BASE + VADDR_4K_OFFSET);
+
+        let baseline = translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory);
+        assert_eq!(baseline, Some(expected));
+        assert!(is_mapped(harness.root, VirtAddr(VADDR_4K), &harness.memory));
+
+        let raw = harness
+            .memory
+            .setup_read_raw(fixture.pt, pt_index(VADDR_4K));
+        assert_eq!(raw & BIT7, 0, "baseline leaf must not have bit 7 set");
+        harness
+            .memory
+            .setup_write_raw(fixture.pt, pt_index(VADDR_4K), raw | BIT7);
+
         assert_eq!(
-            translated.unwrap(),
-            PhysAddr(paddr),
-            "translated phys addr should match"
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(expected),
+            "4 KiB leaf bit 7 is PAT and must not change the physical address"
         );
     }
 
     #[test]
-    fn test_unaligned_map_fails() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x10001usize; // unaligned
-        let paddr = 0x200000usize;
-        let result = map_page(
-            root,
-            VirtAddr(vaddr),
-            PhysAddr(paddr),
-            PteFlags::kernel_rw(),
-            &mut phys_mem,
-            &mut allocator,
+    fn translate_two_mib_huge_hierarchy_and_pat_bit12() {
+        let mut harness = TestHarness::new();
+        let fixture = setup_two_mib(&mut harness, VADDR_2M, PADDR_2M_BASE, 0);
+        let expected = PhysAddr(PADDR_2M_BASE + VADDR_2M_OFFSET);
+
+        let baseline = translate_address(harness.root, VirtAddr(VADDR_2M), &harness.memory);
+        assert_eq!(baseline, Some(expected));
+
+        let raw = harness
+            .memory
+            .setup_read_raw(fixture.pd, pd_index(VADDR_2M));
+        assert_ne!(raw & PTE_PAGE_SIZE, 0, "2 MiB PDE must have PS=1");
+        assert_eq!(raw & PAT_HUGE_BIT, 0, "baseline PDE must not have PAT set");
+        harness
+            .memory
+            .setup_write_raw(fixture.pd, pd_index(VADDR_2M), raw | PAT_HUGE_BIT);
+
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_2M), &harness.memory),
+            Some(expected),
+            "2 MiB bit 12 is PAT and must not alter the physical address"
         );
-        assert!(result.is_err(), "map_page with unaligned vaddr should fail");
-        // Verify allocator state is unchanged
-        assert_eq!(allocator.failure_count(), 0, "allocator should have no failures");
     }
 
     #[test]
-    fn test_translate_unmapped_fails() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
+    fn translate_one_gib_huge_hierarchy_and_pat_bit12() {
+        let mut harness = TestHarness::new();
+        let fixture = setup_one_gib(&mut harness, VADDR_1G, PADDR_1G_BASE, 0);
+        let expected = PhysAddr(PADDR_1G_BASE + VADDR_1G_OFFSET);
+
+        let baseline = translate_address(harness.root, VirtAddr(VADDR_1G), &harness.memory);
+        assert_eq!(baseline, Some(expected));
+
+        let raw = harness
+            .memory
+            .setup_read_raw(fixture.pdpt, pdpt_index(VADDR_1G));
+        assert_ne!(raw & PTE_PAGE_SIZE, 0, "1 GiB PDPTE must have PS=1");
+        assert_eq!(
+            raw & PAT_HUGE_BIT,
+            0,
+            "baseline PDPTE must not have PAT set"
+        );
+        harness
+            .memory
+            .setup_write_raw(fixture.pdpt, pdpt_index(VADDR_1G), raw | PAT_HUGE_BIT);
+
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_1G), &harness.memory),
+            Some(expected),
+            "1 GiB bit 12 is PAT and must not alter the physical address"
+        );
+    }
+
+    #[test]
+    fn translate_accepts_nx_and_high_physical_bits_within_52_bits() {
+        assert_eq!(MAX_PHYS_ADDR, 1usize << 52);
+        let mut harness = TestHarness::new();
+        let highest_page = MAX_PHYS_ADDR - PAGE_SIZE;
+        let fixture = setup_four_kib(&mut harness, VADDR_4K, highest_page, 0);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(highest_page + VADDR_4K_OFFSET))
+        );
+
+        // Bit 51 is a valid physical-address bit.
+        let raw = harness
+            .memory
+            .setup_read_raw(fixture.pt, pt_index(VADDR_4K));
+        assert_ne!(raw & (1usize << 51), 0);
+
+        // NX (bit 63) is allowed on the leaf and on every link entry.
+        let nx = 1usize << 63;
+        assert_ne!(raw & nx, 0);
+        for (table, index) in [
+            (harness.root, pml4_index(VADDR_4K)),
+            (fixture.pdpt, pdpt_index(VADDR_4K)),
+            (fixture.pd, pd_index(VADDR_4K)),
+        ] {
+            let link = harness.memory.setup_read_raw(table, index);
+            harness.memory.setup_write_raw(table, index, link | nx);
+        }
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(highest_page + VADDR_4K_OFFSET))
+        );
+    }
+
+    #[test]
+    fn translate_rejects_2mib_reserved_bits_13_through_20_individually() {
+        for bit in 13..=20 {
+            assert_2m_reserved_bit_rejected(bit);
+        }
+    }
+
+    #[test]
+    fn translate_rejects_1gib_reserved_bits_13_through_29_individually() {
+        for bit in 13..=29 {
+            assert_1g_reserved_bit_rejected(bit);
+        }
+    }
+
+    #[test]
+    fn translate_rejects_high_reserved_bits_52_through_62_everywhere() {
+        for bit in 52..=62 {
+            assert_4k_reserved_bit_rejected(bit);
+            assert_2m_reserved_bit_rejected(bit);
+            assert_1g_reserved_bit_rejected(bit);
+        }
+    }
+
+    #[test]
+    fn translate_rejects_invalid_roots_noncanonical_and_unmapped_addresses() {
+        let harness = TestHarness::new();
+        let unmapped = VirtAddr(VADDR_4K);
+        assert_eq!(
+            translate_address(harness.root, unmapped, &harness.memory),
+            None
+        );
+        assert_eq!(
+            translate_address(PhysAddr(0x1001), unmapped, &harness.memory),
+            None
+        );
+        assert_eq!(
+            translate_address(PhysAddr(MAX_PHYS_ADDR), unmapped, &harness.memory),
+            None
+        );
+        for noncanonical in [
+            0x0000_8000_0000_0000usize,
+            0x0000_ffff_ffff_f000usize,
+            0xffff_0000_0000_0000usize,
+        ] {
+            assert!(!auralis_memory::is_canonical_vaddr(noncanonical));
+            assert_eq!(
+                translate_address(harness.root, VirtAddr(noncanonical), &harness.memory),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn translate_rejects_pml4_huge_and_4kib_non_present_entries() {
+        let mut harness = TestHarness::new();
+        let target = 0x0000_0000_0020_0000usize;
+        let bad_pml4 = Pte::from_phys(PhysAddr(0x200000), leaf_flags())
+            .unwrap()
+            .raw
+            | PTE_PAGE_SIZE;
+        harness
+            .memory
+            .setup_write_raw(harness.root, pml4_index(target), bad_pml4);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(target), &harness.memory),
+            None
+        );
+
+        let mut harness = TestHarness::new();
+        let fixture = setup_four_kib(&mut harness, VADDR_4K, PADDR_4K_BASE, 0);
+        let raw = harness
+            .memory
+            .setup_read_raw(fixture.pt, pt_index(VADDR_4K));
+        harness
+            .memory
+            .setup_write_raw(fixture.pt, pt_index(VADDR_4K), raw & !1);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            None
+        );
+    }
+
+    // --- Shared test helpers ---
+
+    fn walk_mapped_4k(
+        harness: &TestHarness,
+        vaddr: usize,
+    ) -> (PhysAddr, PhysAddr, PhysAddr, usize) {
+        let pml4_raw = harness
+            .memory
+            .setup_read_raw(harness.root, pml4_index(vaddr));
+        let pml4 = Pte::from_raw(pml4_raw);
+        assert!(pml4.is_present(), "PML4 entry not present");
+        let pdpt = pml4.phys_addr();
+        assert!(pml4_raw & PTE_PAGE_SIZE == 0, "PML4 entry must not be huge");
+
+        let pdpt_raw = harness.memory.setup_read_raw(pdpt, pdpt_index(vaddr));
+        let pdpt_pte = Pte::from_raw(pdpt_raw);
+        assert!(pdpt_pte.is_present(), "PDPT entry not present");
+        assert!(pdpt_raw & PTE_PAGE_SIZE == 0, "PDPT entry must not be huge");
+        let pd = pdpt_pte.phys_addr();
+
+        let pd_raw = harness.memory.setup_read_raw(pd, pd_index(vaddr));
+        let pd_pte = Pte::from_raw(pd_raw);
+        assert!(pd_pte.is_present(), "PD entry not present");
+        assert!(pd_raw & PTE_PAGE_SIZE == 0, "PD entry must not be huge");
+        let pt = pd_pte.phys_addr();
+
+        let leaf_raw = harness.memory.setup_read_raw(pt, pt_index(vaddr));
         assert!(
-            translated.is_none(),
-            "translate_address of unmapped vaddr should return None"
+            Pte::from_raw(leaf_raw).is_present(),
+            "PT leaf entry not present"
         );
+        (pdpt, pd, pt, leaf_raw)
     }
 
-    #[test]
-    fn test_inject_alloc_failure() {
-        let injector = FailureInjector {
-            allocate_failure: true,
-            allocate_failure_at: 1, // fail on 1st allocate
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let result = allocator.allocate_frame();
-        assert!(result.is_err(), "first allocate should fail with injection");
-    }
-
-    #[test]
-    fn test_inject_free_failure() {
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: true,
-            free_failure_at: 1, // fail on 1st free
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let frame = allocator.allocate_frame().expect("allocate first");
-        let result = allocator.free_frame(frame);
-        assert!(result.is_err(), "first free should fail with injection");
-    }
-
-    #[test]
-    fn test_inject_zero_failure() {
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: true,
-            zero_failure_at: 1, // fail on 1st zero
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let frame = allocator.allocate_frame().expect("allocate first");
-        let result = allocator.zero_frame(frame);
-        assert!(result.is_err(), "first zero should fail with injection");
-    }
-
-    #[test]
-    fn test_inject_alloc_then_free() {
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: true,
-            free_failure_at: 2, // fail on 2nd free
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let frame1 = allocator.allocate_frame().expect("allocate 1st");
-        let frame2 = allocator.allocate_frame().expect("allocate 2nd");
-        // First free should succeed
-        let r1 = allocator.free_frame(frame1);
-        assert!(r1.is_ok(), "first free should succeed");
-        // Second free should fail
-        let r2 = allocator.free_frame(frame2);
-        assert!(r2.is_err(), "second free should fail with injection");
-    }
-
-    // --- map_page production algorithm tests ---
-
-    #[test]
-    fn test_map_page_success_and_translate() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
+    fn map_test_page(harness: &mut TestHarness, vaddr: usize, paddr: usize) {
+        harness.controller.arm(&[]);
         let result = map_page(
+            harness.root,
+            VirtAddr(vaddr),
+            PhysAddr(paddr),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Ok(()), "map_page setup failed for {vaddr:#x}");
+    }
+
+    fn map_test_range(harness: &mut TestHarness, vaddr: usize, paddr: usize, size: usize) {
+        harness.controller.arm(&[]);
+        let result = map_range(
+            harness.root,
+            VirtAddr(vaddr),
+            PhysAddr(paddr),
+            size,
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Ok(()), "map_range setup failed for {vaddr:#x}");
+    }
+
+    fn assert_all_operations_untouched(controller: &FailureController) {
+        for op in [
+            FailureOp::Allocate,
+            FailureOp::Read,
+            FailureOp::Write,
+            FailureOp::Zero,
+            FailureOp::Release,
+        ] {
+            let state = controller.operation(op);
+            assert_eq!(state.attempts, 0, "{op:?} attempts");
+            assert_eq!(state.successes, 0, "{op:?} successes");
+            assert!(!state.triggered, "{op:?} unexpectedly triggered");
+            assert_eq!(state.successful_before_failure, None, "{op:?}");
+        }
+        assert_eq!(controller.last_failed(), None);
+        assert!(controller.triggered_ops().is_empty());
+    }
+
+    fn assert_rejected_map_range(
+        harness: &mut TestHarness,
+        root: PhysAddr,
+        vaddr: usize,
+        paddr: usize,
+        size: usize,
+        flags: PteFlags,
+        expected: PagingError,
+    ) {
+        harness.controller.arm(&[]);
+        let owned_before = harness.allocator.owned_count();
+        let free_before = harness.allocator.free_frame_count();
+        let result = map_range(
             root,
             VirtAddr(vaddr),
             PhysAddr(paddr),
-            PteFlags::kernel_rw(),
-            &mut phys_mem,
-            &mut allocator,
+            size,
+            flags,
+            &mut harness.memory,
+            &mut harness.allocator,
         );
-        assert!(
-            result.is_ok(),
-            "map_page should succeed: {:?}",
-            result.err()
-        );
-        // Inspect page-table state after success
-        assert!(is_mapped(root, VirtAddr(vaddr), &phys_mem), "page should be mapped after map_page");
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(translated.is_some(), "translate_address should succeed");
-        assert_eq!(translated.unwrap(), PhysAddr(paddr), "translated phys addr should match");
+        assert_eq!(result, Err(expected));
+        assert_eq!(harness.allocator.owned_count(), owned_before);
+        assert_eq!(harness.allocator.free_frame_count(), free_before);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert_all_operations_untouched(&harness.controller);
     }
 
+    fn assert_rejected_unmap_range(
+        harness: &mut TestHarness,
+        root: PhysAddr,
+        vaddr: usize,
+        size: usize,
+        expected: PagingError,
+    ) {
+        harness.controller.arm(&[]);
+        let owned_before = harness.allocator.owned_count();
+        let free_before = harness.allocator.free_frame_count();
+        let result = unmap_range(
+            root,
+            VirtAddr(vaddr),
+            size,
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Err(expected));
+        assert_eq!(harness.allocator.owned_count(), owned_before);
+        assert_eq!(harness.allocator.free_frame_count(), free_before);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert_all_operations_untouched(&harness.controller);
+    }
+
+    // --- Deterministic failure controller ---
+
     #[test]
-    fn test_map_page_unaligned_vaddr_fails() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x10001usize; // unaligned
-        let paddr = 0x200000usize;
+    fn failure_controller_tracks_independent_operations_and_exact_indices() {
+        let controller = FailureController::new();
+        let mut memory = TestPhysicalMemory::new(controller.clone());
+        let mut allocator = TestFrameAllocator::new(controller.clone());
+
+        // Read: allow one success, fail the second, then recover.
+        controller.arm(&[(FailureOp::Read, 1)]);
+        let addr = PhysAddr(0);
+        assert_eq!(memory.read_u64_phys(addr), Ok(0));
+        assert_eq!(memory.read_u64_phys(addr), Err(controller.read_error()));
+        assert_eq!(memory.read_u64_phys(addr), Ok(0));
+        let read = controller.operation(FailureOp::Read);
+        assert_eq!(read.fail_at, Some(1));
+        assert_eq!(read.attempts, 3);
+        assert_eq!(read.successes, 2);
+        assert!(read.triggered);
+        assert_eq!(read.successful_before_failure, Some(1));
+        assert_eq!(controller.last_failed(), Some(FailureOp::Read));
+        assert_eq!(controller.triggered_ops(), vec![FailureOp::Read]);
+        // Independent operation counters were not touched.
+        assert_eq!(controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(controller.operation(FailureOp::Allocate).attempts, 0);
+        assert_eq!(controller.operation(FailureOp::Zero).attempts, 0);
+        assert_eq!(controller.operation(FailureOp::Release).attempts, 0);
+
+        // Write: index 2 allows two successes then fails the third.
+        controller.arm(&[(FailureOp::Write, 2)]);
+        assert_eq!(memory.write_u64_phys(PhysAddr(8), 1), Ok(()));
+        assert_eq!(memory.write_u64_phys(PhysAddr(16), 2), Ok(()));
+        assert_eq!(
+            memory.write_u64_phys(PhysAddr(24), 3),
+            Err(controller.write_error())
+        );
+        assert_eq!(memory.write_u64_phys(PhysAddr(32), 4), Ok(()));
+        let write = controller.operation(FailureOp::Write);
+        assert_eq!(write.fail_at, Some(2));
+        assert_eq!(write.attempts, 4);
+        assert_eq!(write.successes, 3);
+        assert!(write.triggered);
+        assert_eq!(write.successful_before_failure, Some(2));
+        assert_eq!(controller.operation(FailureOp::Read).attempts, 0);
+
+        // Zero: index 0 fails the first attempt with its distinct error.
+        controller.arm(&[(FailureOp::Zero, 0)]);
+        assert_eq!(memory.zero_frame(PhysAddr(0)), Err(controller.zero_error()));
+        assert_eq!(memory.zero_frame(PhysAddr(0)), Ok(()));
+        let zero = controller.operation(FailureOp::Zero);
+        assert_eq!(zero.attempts, 2);
+        assert_eq!(zero.successes, 1);
+        assert!(zero.triggered);
+        assert_eq!(zero.successful_before_failure, Some(0));
+
+        // Allocate: index 1 allows one allocation then fails the second.
+        controller.arm(&[(FailureOp::Allocate, 1)]);
+        let first = allocator.allocate_phys_frame().expect("first allocation");
+        assert!(allocator.is_owned(first));
+        assert_eq!(allocator.allocate_phys_frame(), None);
+        let third = allocator
+            .allocate_phys_frame()
+            .expect("recovered allocation");
+        assert!(allocator.is_owned(third));
+        let allocate = controller.operation(FailureOp::Allocate);
+        assert_eq!(allocate.fail_at, Some(1));
+        assert_eq!(allocate.attempts, 3);
+        assert_eq!(allocate.successes, 2);
+        assert!(allocate.triggered);
+        assert_eq!(allocate.successful_before_failure, Some(1));
+
+        // Release: index 1 allows one free then fails the second.
+        let mut release_allocator = TestFrameAllocator::new(controller.clone());
+        let f0 = release_allocator.allocate_setup();
+        let f1 = release_allocator.allocate_setup();
+        let f2 = release_allocator.allocate_setup();
+        controller.arm(&[(FailureOp::Release, 1)]);
+        assert_eq!(release_allocator.free_phys_frame(f0), Ok(()));
+        assert_eq!(
+            release_allocator.free_phys_frame(f1),
+            Err(controller.release_error())
+        );
+        assert_eq!(release_allocator.free_phys_frame(f2), Ok(()));
+        let release = controller.operation(FailureOp::Release);
+        assert_eq!(release.fail_at, Some(1));
+        assert_eq!(release.attempts, 3);
+        assert_eq!(release.successes, 2);
+        assert!(release.triggered);
+        assert_eq!(release.successful_before_failure, Some(1));
+        assert!(release_allocator.is_owned(f1));
+        assert!(!release_allocator.is_owned(f0));
+        assert!(!release_allocator.is_owned(f2));
+        assert_eq!(release_allocator.owned_count(), 1);
+        assert_eq!(release_allocator.double_free_attempts, 0);
+    }
+
+    // --- map_page ---
+
+    #[test]
+    fn map_page_builds_real_four_level_hierarchy() {
+        let mut harness = TestHarness::new();
+        harness.controller.arm(&[]);
         let result = map_page(
-            root,
-            VirtAddr(vaddr),
-            PhysAddr(paddr),
-            PteFlags::kernel_rw(),
-            &mut phys_mem,
-            &mut allocator,
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            PhysAddr(PADDR_4K_BASE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
         );
-        assert!(result.is_err(), "map_page with unaligned vaddr should fail");
-        // Verify allocator state is unchanged
-        assert_eq!(allocator.failure_count(), 0, "allocator should have no failures");
+        assert_eq!(result, Ok(()));
+
+        let (pdpt, pd, pt, leaf_raw) = walk_mapped_4k(&harness, VADDR_4K_PAGE);
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+            link_entry(pdpt).raw,
+            "root entry must link PDPT frame in PML4 slot"
+        );
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(pdpt, pdpt_index(VADDR_4K_PAGE)),
+            link_entry(pd).raw,
+            "PDPT entry must link PD frame in PDPT slot"
+        );
+        assert_eq!(
+            harness.memory.setup_read_raw(pd, pd_index(VADDR_4K_PAGE)),
+            link_entry(pt).raw,
+            "PD entry must link PT frame in PD slot"
+        );
+        assert_eq!(
+            leaf_raw,
+            Pte::from_phys(PhysAddr(PADDR_4K_BASE), leaf_flags())
+                .unwrap()
+                .raw,
+            "leaf must be stored in the PT, not a parent frame"
+        );
+        for table in [harness.root, pdpt, pd, pt] {
+            assert_eq!(
+                harness.memory.count_nonzero_entries(table),
+                1,
+                "wrong entries written into table frame {:#x}",
+                table.0
+            );
+        }
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(harness.allocator.is_owned(pdpt));
+        assert!(harness.allocator.is_owned(pd));
+        assert!(harness.allocator.is_owned(pt));
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // Fresh chain: one PML4 read, three frames allocated/zeroed, four
+        // writes (leaf, two internal links, one root publication link).
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 1);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            3
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Zero).attempts, 3);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 4);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert!(harness.controller.triggered_ops().is_empty());
+
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(PADDR_4K_BASE + VADDR_4K_OFFSET))
+        );
+        assert!(is_mapped(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            &harness.memory
+        ));
     }
 
     #[test]
-    fn test_map_page_unaligned_paddr_fails() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200001usize; // unaligned physical
+    fn map_page_reuses_existing_tables_without_allocating() {
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        let (pdpt, pd, pt, _) = walk_mapped_4k(&harness, VADDR_4K_PAGE);
+        assert_eq!(harness.allocator.owned_count(), 4);
+
+        harness.controller.arm(&[]);
+        let second_vaddr = VADDR_4K_PAGE + PAGE_SIZE;
+        let second_paddr = PADDR_4K_BASE + PAGE_SIZE;
         let result = map_page(
-            root,
-            VirtAddr(vaddr),
-            PhysAddr(paddr),
-            PteFlags::kernel_rw(),
-            &mut phys_mem,
-            &mut allocator,
+            harness.root,
+            VirtAddr(second_vaddr),
+            PhysAddr(second_paddr),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
         );
-        assert!(result.is_err(), "map_page with unaligned paddr should fail");
-    }
+        assert_eq!(result, Ok(()));
 
-    #[test]
-    fn test_map_page_already_mapped() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr1 = 0x200000usize;
-        let paddr2 = 0x300000usize;
-        // First map
-        let result1 = map_page(
-            root,
-            VirtAddr(vaddr),
-            PhysAddr(paddr1),
-            PteFlags::kernel_rw(),
-            &mut phys_mem,
-            &mut allocator,
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert_eq!(harness.memory.count_nonzero_entries(pt), 2);
+        assert_eq!(harness.memory.count_nonzero_entries(pd), 1);
+        assert_eq!(
+            walk_mapped_4k(&harness, second_vaddr).0,
+            pdpt,
+            "existing hierarchy must be reused"
         );
-        assert!(result1.is_ok(), "first map_page should succeed");
-        // Second map to same vaddr should fail
-        let result2 = map_page(
-            root,
-            VirtAddr(vaddr),
-            PhysAddr(paddr2),
-            PteFlags::kernel_rw(),
-            &mut phys_mem,
-            &mut allocator,
+        assert_eq!(walk_mapped_4k(&harness, second_vaddr).1, pd);
+        assert_eq!(walk_mapped_4k(&harness, second_vaddr).2, pt);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Read).attempts,
+            4,
+            "three link reads plus the existing leaf check"
         );
-        assert!(result2.is_err(), "map_page to already-mapped vaddr should fail");
-        // Verify the original mapping is still intact
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(translated.is_some(), "original mapping should still be present");
-        assert_eq!(translated.unwrap(), PhysAddr(paddr1), "original mapping should persist");
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 1);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            0
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Zero).attempts, 0);
+
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(PADDR_4K_BASE + VADDR_4K_OFFSET))
+        );
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(second_vaddr + VADDR_4K_OFFSET),
+                &harness.memory
+            ),
+            Some(PhysAddr(second_paddr + VADDR_4K_OFFSET))
+        );
     }
 
     #[test]
-    fn test_map_page_alloc_failure_during_table_walk() {
-        // Simulate: first 3 intermediate table slots fail, 4th succeeds
-        let injector = FailureInjector {
-            allocate_failure: true,
-            allocate_failure_at: 1, // fail on 1st allocate, but we'll manage counter
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // The injector fails on the 1st allocate; allocate_frame is called 4 times
-        // in map_page for needed=4. The first one will fail.
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Should fail with FrameAllocationFailed or CleanupFailed
-        assert!(result.is_err(), "map_page should fail with allocation injection");
-        // After failure, some frames may have been allocated and released
-        // The allocator should be in a consistent state
+    fn map_page_rejects_invalid_inputs_without_side_effects() {
+        let mut harness = TestHarness::new();
+        let root_before = harness
+            .memory
+            .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE));
+
+        let mut not_present = leaf_flags();
+        not_present.present = false;
+        let mut write_execute = leaf_flags();
+        write_execute.nx = false;
+
+        let cases: &[(PhysAddr, usize, usize, PteFlags, PagingError)] = &[
+            (
+                PhysAddr(0x1001),
+                VADDR_4K_PAGE,
+                PADDR_4K_BASE,
+                leaf_flags(),
+                PagingError::InvalidRoot,
+            ),
+            (
+                PhysAddr(MAX_PHYS_ADDR),
+                VADDR_4K_PAGE,
+                PADDR_4K_BASE,
+                leaf_flags(),
+                PagingError::InvalidRoot,
+            ),
+            (
+                harness.root,
+                VADDR_4K_PAGE + 1,
+                PADDR_4K_BASE,
+                leaf_flags(),
+                PagingError::MisalignedAddress,
+            ),
+            (
+                harness.root,
+                0x0000_8000_0000_0000,
+                PADDR_4K_BASE,
+                leaf_flags(),
+                PagingError::NonCanonicalAddress,
+            ),
+            (
+                harness.root,
+                VADDR_4K_PAGE,
+                PADDR_4K_BASE + 1,
+                leaf_flags(),
+                PagingError::MisalignedAddress,
+            ),
+            (
+                harness.root,
+                VADDR_4K_PAGE,
+                MAX_PHYS_ADDR,
+                leaf_flags(),
+                PagingError::PhysicalAddressOutOfRange,
+            ),
+            (
+                harness.root,
+                VADDR_4K_PAGE,
+                PADDR_4K_BASE,
+                not_present,
+                PagingError::InvalidFlags,
+            ),
+            (
+                harness.root,
+                VADDR_4K_PAGE,
+                PADDR_4K_BASE,
+                write_execute,
+                PagingError::WriteExecuteConflict,
+            ),
+        ];
+
+        for case in cases {
+            let (root, vaddr, paddr, flags, expected) =
+                (case.0, case.1, case.2, case.3, case.4.clone());
+            harness.controller.arm(&[]);
+            let owned_before = harness.allocator.owned_count();
+            let result = map_page(
+                root,
+                VirtAddr(vaddr),
+                PhysAddr(paddr),
+                flags,
+                &mut harness.memory,
+                &mut harness.allocator,
+            );
+            assert_eq!(result, Err(expected), "case vaddr={vaddr:#x}");
+            assert_eq!(harness.allocator.owned_count(), owned_before);
+            assert_eq!(
+                harness
+                    .memory
+                    .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+                root_before
+            );
+            assert_all_operations_untouched(&harness.controller);
+        }
     }
 
     #[test]
-    fn test_map_page_read_failure_injector() {
-        // Test that read failures injected via the backend are propagated
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: true,
-            read_failure_at: 1, // fail on 1st read
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, Some(injector))
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // First map should succeed (no read yet)
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(result.is_ok(), "map_page should succeed before read failure");
-        // Now translate should trigger the read failure
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        // Read failure should cause translation to fail
-        assert!(translated.is_none(), "translation should fail after injected read failure");
-        // Failure counter should have been incremented
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
+    fn map_page_rejects_already_mapped_and_huge_intermediates() {
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        let (_, _, pt, leaf_before) = walk_mapped_4k(&harness, VADDR_4K_PAGE);
+
+        harness.controller.arm(&[]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            PhysAddr(PADDR_4K_BASE + PAGE_SIZE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Err(PagingError::AlreadyMapped));
+        assert_eq!(
+            harness.memory.setup_read_raw(pt, pt_index(VADDR_4K_PAGE)),
+            leaf_before
+        );
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            0
+        );
+
+        // 2 MiB huge PDE blocks 4 KiB map_page for any page in its range.
+        let mut huge2m = TestHarness::new();
+        setup_two_mib(&mut huge2m, VADDR_2M, PADDR_2M_BASE, 0);
+        let huge_owned = huge2m.allocator.owned_count();
+        huge2m.controller.arm(&[]);
+        let huge2m_page = VADDR_2M & !(PAGE_SIZE - 1);
+        let result = map_page(
+            huge2m.root,
+            VirtAddr(huge2m_page + PAGE_SIZE),
+            PhysAddr(0x1000),
+            leaf_flags(),
+            &mut huge2m.memory,
+            &mut huge2m.allocator,
+        );
+        assert_eq!(result, Err(PagingError::UnexpectedHugePage));
+        assert_eq!(huge2m.allocator.owned_count(), huge_owned);
+        assert_eq!(huge2m.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(
+            translate_address(huge2m.root, VirtAddr(VADDR_2M), &huge2m.memory),
+            Some(PhysAddr(PADDR_2M_BASE + VADDR_2M_OFFSET))
+        );
+
+        // 1 GiB huge PDPTE blocks 4 KiB map_page for any page in its range.
+        let mut huge1g = TestHarness::new();
+        setup_one_gib(&mut huge1g, VADDR_1G, PADDR_1G_BASE, 0);
+        let huge1g_owned = huge1g.allocator.owned_count();
+        huge1g.controller.arm(&[]);
+        let huge1g_page = VADDR_1G & !(PAGE_SIZE - 1);
+        let result = map_page(
+            huge1g.root,
+            VirtAddr(huge1g_page + PAGE_SIZE),
+            PhysAddr(0x1000),
+            leaf_flags(),
+            &mut huge1g.memory,
+            &mut huge1g.allocator,
+        );
+        assert_eq!(result, Err(PagingError::UnexpectedHugePage));
+        assert_eq!(huge1g.allocator.owned_count(), huge1g_owned);
+        assert_eq!(huge1g.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(
+            translate_address(huge1g.root, VirtAddr(VADDR_1G), &huge1g.memory),
+            Some(PhysAddr(PADDR_1G_BASE + VADDR_1G_OFFSET))
+        );
+    }
+
+    // --- map_page failure cleanup ---
+
+    #[test]
+    fn map_page_read_failure_propagates_exact_backend_error() {
+        let mut harness = TestHarness::new();
+        harness.controller.arm(&[(FailureOp::Read, 0)]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            PhysAddr(PADDR_4K_BASE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(
+            result,
+            Err(PagingError::Backend(harness.controller.read_error()))
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert_all_other_operations_untouched(&harness.controller, FailureOp::Read);
+        let read = harness.controller.operation(FailureOp::Read);
+        assert_eq!(read.attempts, 1);
+        assert_eq!(read.successes, 0);
+        assert!(read.triggered);
+        assert_eq!(read.successful_before_failure, Some(0));
+        assert_eq!(harness.controller.last_failed(), Some(FailureOp::Read));
+        assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Read]);
+
+        // Read failure on the second traversal read, with prior reads
+        // succeeding, propagates the same exact backend error.
+        let mut harness = TestHarness::new();
+        setup_four_kib(&mut harness, VADDR_4K, PADDR_4K_BASE, 0);
+        let owned = harness.allocator.owned_count();
+        let other_vaddr = (VADDR_4K_PAGE + 0x4000_0000) & !(PAGE_SIZE - 1);
+        harness.controller.arm(&[(FailureOp::Read, 1)]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(other_vaddr),
+            PhysAddr(PADDR_4K_BASE + PAGE_SIZE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(
+            result,
+            Err(PagingError::Backend(harness.controller.read_error()))
+        );
+        assert_eq!(harness.allocator.owned_count(), owned);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        let read = harness.controller.operation(FailureOp::Read);
+        assert_eq!(read.attempts, 2);
+        assert_eq!(read.successes, 1);
+        assert!(read.triggered);
+        assert_eq!(read.successful_before_failure, Some(1));
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            0
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(PADDR_4K_BASE + VADDR_4K_OFFSET)),
+            "existing mapping must remain intact"
+        );
+    }
+
+    fn assert_all_other_operations_untouched(
+        controller: &FailureController,
+        expected_triggered: FailureOp,
+    ) {
+        for op in [
+            FailureOp::Allocate,
+            FailureOp::Read,
+            FailureOp::Write,
+            FailureOp::Zero,
+            FailureOp::Release,
+        ] {
+            if op == expected_triggered {
+                continue;
+            }
+            let state = controller.operation(op);
+            assert_eq!(state.attempts, 0, "{op:?} attempts");
+            assert!(!state.triggered, "{op:?} unexpectedly triggered");
+        }
     }
 
     #[test]
-    fn test_map_page_write_failure_injector() {
-        // Test that write failures injected via the backend are propagated
-        // during map_page table-walk writes.
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: true,
-            write_failure_at: 1, // fail on 1st write
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, Some(injector))
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map should fail due to injected write failure during table walk
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Write failure should cause map_page to fail
-        assert!(result.is_err(), "write failure should cause map_page to fail");
-        // Verify the specific write error variant
+    fn map_page_allocation_failure_rolls_back_new_frames() {
+        // Fail the third allocation after two frames were already allocated
+        // and zeroed. Both must be freed and no chain may be published.
+        let mut harness = TestHarness::new();
+        harness.controller.arm(&[(FailureOp::Allocate, 2)]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            PhysAddr(PADDR_4K_BASE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Err(PagingError::FrameAllocationFailed));
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert_eq!(harness.allocator.free_frame_count(), TEST_FRAMES - 1);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+            0,
+            "root must not link any partially constructed chain"
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K_PAGE), &harness.memory),
+            None
+        );
+
+        let allocate = harness.controller.operation(FailureOp::Allocate);
+        assert_eq!(allocate.fail_at, Some(2));
+        assert_eq!(allocate.attempts, 3);
+        assert_eq!(allocate.successes, 2);
+        assert!(allocate.triggered);
+        assert_eq!(allocate.successful_before_failure, Some(2));
+        let zero = harness.controller.operation(FailureOp::Zero);
+        assert_eq!(zero.attempts, 2);
+        assert_eq!(zero.successes, 2);
+        assert!(!zero.triggered);
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 2);
+        assert_eq!(release.successes, 2);
+        assert!(!release.triggered);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(harness.controller.last_failed(), Some(FailureOp::Allocate));
+        assert_eq!(
+            harness.controller.triggered_ops(),
+            vec![FailureOp::Allocate]
+        );
+
+        // Fail the first allocation: nothing to release.
+        let mut harness = TestHarness::new();
+        harness.controller.arm(&[(FailureOp::Allocate, 0)]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            PhysAddr(PADDR_4K_BASE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Err(PagingError::FrameAllocationFailed));
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            1
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Zero).attempts, 0);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn map_page_zero_failure_cleans_up_and_preserves_cleanup_failure() {
+        // Zero failure on the second frame; cleanup releases the failed frame
+        // and the previously allocated frame without error.
+        let mut harness = TestHarness::new();
+        harness.controller.arm(&[(FailureOp::Zero, 1)]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            PhysAddr(PADDR_4K_BASE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(
+            result,
+            Err(PagingError::Backend(harness.controller.zero_error()))
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+            0
+        );
+        let zero = harness.controller.operation(FailureOp::Zero);
+        assert_eq!(zero.attempts, 2);
+        assert_eq!(zero.successes, 1);
+        assert!(zero.triggered);
+        assert_eq!(zero.successful_before_failure, Some(1));
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 2);
+        assert_eq!(release.successes, 2);
+        assert!(!release.triggered);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            2
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(harness.controller.last_failed(), Some(FailureOp::Zero));
+        assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Zero]);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // Zero failure plus release failure: original backend error and the
+        // release cleanup failure are both preserved. The failed frame is
+        // released first, then releasing the previously allocated frame fails.
+        let mut harness = TestHarness::new();
+        harness
+            .controller
+            .arm(&[(FailureOp::Zero, 1), (FailureOp::Release, 1)]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            PhysAddr(PADDR_4K_BASE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let release_error = harness.controller.release_error();
+        let zero_error = harness.controller.zero_error();
+        let first_allocated = PhysAddr(PAGE_SIZE);
         match result {
-            Err(auralis_memory::PagingError::WriteExecuteConflict) => {},
-            other => panic!("Expected WriteExecuteConflict or similar write error, got {:?}", other),
+            Err(PagingError::CleanupFailed(cleanup)) => {
+                assert_eq!(cleanup.original, PagingErrorKind::Backend(zero_error));
+                assert_eq!(cleanup.kind, CleanupKind::FreeFrame(first_allocated));
+                assert_eq!(cleanup.detail, release_error as u64);
+                assert_eq!(cleanup.frame, Some(first_allocated));
+            }
+            other => panic!("expected CleanupFailed, got {other:?}"),
         }
-        // Failure counter should have been incremented
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-        // After failed map_page, no dangling reference should remain
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(translated.is_none(), "after failed map_page, page should not be mapped");
+        assert_eq!(harness.allocator.owned_count(), 2);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(harness.allocator.is_owned(first_allocated));
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+            0
+        );
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 2);
+        assert_eq!(release.successes, 1);
+        assert!(release.triggered);
+        assert_eq!(release.successful_before_failure, Some(1));
+        let zero = harness.controller.operation(FailureOp::Zero);
+        assert_eq!(zero.attempts, 2);
+        assert_eq!(zero.successes, 1);
+        assert_eq!(zero.successful_before_failure, Some(1));
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
     }
 
     #[test]
-    fn test_map_page_zero_failure_injector() {
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: true,
-            zero_failure_at: 1, // fail on 1st zero
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, Some(injector))
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map should succeed before zero failure
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Zero failure on 1st zero should cause map_page to fail
-        assert!(result.is_err(), "zero failure should cause map_page to fail");
-        // Failure counter should have been incremented
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-    }
-
-    #[test]
-    fn test_map_page_rollback_preserves_state() {
-        // Test that map_page rollback doesn't leave dangling references
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: true,
-            free_failure_at: 1, // fail on 1st free during rollback
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Trigger a failure that causes rollback (e.g., zero_frame failure after allocation)
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Rollback should leave the allocator in a consistent state
-        // No dangling references should remain
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-        // The original mapping should not have been permanently established
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        // After rollback, the mapping should not persist
-        assert!(translated.is_none(), "rolled-back mapping should not persist");
-    }
-    #[test]
-    fn test_map_page_alloc_failure_rollback() {
-        // Test that map_page properly handles allocation failure and rollback.
-        let injector = FailureInjector {
-            allocate_failure: true,
-            allocate_failure_at: 1, // fail on first allocation
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map page should fail with FrameAllocationFailed on first attempt
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(result.is_err(), "map_page should fail with allocation failure");
-        match result {
-            Err(auralis_memory::PagingError::FrameAllocationFailed) => {},
-            other => panic!("Expected FrameAllocationFailed, got {:?}", other),
-        }
-        // Failure counter should have been incremented
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-    }
-
-    #[test]
-    fn test_map_range_success() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let size = PAGE_SIZE * 4; // 4 pages
-        // Use the actual production map_range function
-        let result = map_range(root, VirtAddr(vaddr), PhysAddr(paddr), size, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(result.is_ok(), "map_range should succeed for valid 4-page range");
-        // Verify all 4 pages are mapped
-        for i in 0..4 {
-            let v = VirtAddr(vaddr + i * PAGE_SIZE);
-            let translated = translate_address(root, v, &phys_mem);
-            assert!(translated.is_some(), "map_range: page {} should be mapped", i);
-            assert_eq!(translated.unwrap(), PhysAddr(paddr + i * PAGE_SIZE), "map_range: page {} phys should match", i);
-        }
-    }
-
-    #[test]
-    fn test_map_range_partial_failure_rollback() {
-        // Test map_range with failure after some pages mapped,
-        // using the FailureInjector to propagate a failure on the 3rd page.
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, Some(injector))
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let size = PAGE_SIZE * 4; // 4 pages
-        // map_range should fail after partial mapping due to injected failure
-        let result = map_range(root, VirtAddr(vaddr), PhysAddr(paddr), size, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // map_range should return an error
-        assert!(result.is_err(), "map_range with partial failure should return an error");
-        // Failure counter should have been incremented
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-        // After rollback, no pages should be permanently mapped
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(translated.is_none(), "after rollback, mapped page should not persist");
-    }
-
-    #[test]
-    fn test_map_range_invalid_size() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        // map_range with size not a multiple of PAGE_SIZE should fail
-        let result = map_range(root, VirtAddr(0x100000usize), PhysAddr(0x200000usize), 7, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(result.is_err(), "map_range with invalid size should fail");
-    }
-
-    #[test]
-    fn test_map_range_already_mapped_rejection() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        // Map a range of 2 pages using map_range
-        let result1 = map_range(root, VirtAddr(0x100000usize), PhysAddr(0x200000usize), PAGE_SIZE * 2, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(result1.is_ok(), "first map_range should succeed");
-        // Try to map an overlapping range - should fail since the page is already mapped
-        let result2 = map_range(root, VirtAddr(0x100000usize), PhysAddr(0x300000usize), PAGE_SIZE * 2, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Overlapping mapping should fail
-        assert!(result2.is_err(), "second map_range with overlapping range should fail");
-    }
-
-    // --- unmap_page production algorithm tests ---
-
-    #[test]
-    fn test_unmap_page_success() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map first
-        let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(map_result.is_ok(), "map_page should succeed before unmap");
-        // Now unmap
-        let unmap_result = unmap_page(root, VirtAddr(vaddr), &mut phys_mem, &mut allocator);
-        assert!(unmap_result.is_ok(), "unmap_page should succeed: {:?}", unmap_result.err());
-        // Verify page is unmapped
-        assert!(!is_mapped(root, VirtAddr(vaddr), &phys_mem), "page should be unmapped after unmap_page");
-    }
-
-    #[test]
-    fn test_unmap_page_already_unmapped() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map first
-        let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(map_result.is_ok(), "map_page should succeed");
-        // Unmap twice - second should succeed (already unmapped)
-        let unmap1 = unmap_page(root, VirtAddr(vaddr), &mut phys_mem, &mut allocator);
-        assert!(unmap1.is_ok(), "first unmap_page should succeed");
-        let unmap2 = unmap_page(root, VirtAddr(vaddr), &mut phys_mem, &mut allocator);
-        assert!(unmap2.is_ok(), "second unmap_page on already-unmapped should succeed");
-    }
-
-    #[test]
-    fn test_unmap_page_read_failure_injector() {
-        // Test that read failures injected via the backend are propagated
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: true,
-            read_failure_at: 1, // fail on 1st read
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: false,
-            free_failure_at: usize::MAX,
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, Some(injector))
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(map_result.is_ok(), "map_page should succeed before read failure");
-        // Now translate should trigger the read failure
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        // Read failure should cause translation to fail
-        assert!(translated.is_none(), "translation should fail after injected read failure");
-        // Failure counter should have been incremented
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-    }
-
-    #[test]
-    fn test_unmap_page_frame_release_failure() {
-        // Test that frame-release failures after entry clearance are reported
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: true,
-            free_failure_at: 1, // fail on 1st free
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(map_result.is_ok(), "map_page should succeed");
-        // Unmap - may trigger frame-release failure after entry clearance
-        let unmap_result = unmap_page(root, VirtAddr(vaddr), &mut phys_mem, &mut allocator);
-        // The unmap result should be checked for cleanup errors
-        if let Err(PagingError::CleanupFailed(ce)) = unmap_result {
-            // Cleanup failure was reported; also verify the failure counter was incremented
-            assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-        } else {
-            // No cleanup failure; the counter may or may not be incremented depending on implementation
-            // Verify the unmap result is consistent
-            assert!(unmap_result.is_ok() || allocator.failure_count() > 0, "unmap should succeed or report cleanup failure");
-        }
-        // Verify no dangling reference remains after unmap
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(translated.is_none(), "page should be unmapped after unmap_page");
-    }
-
-    #[test]
-    fn test_unmap_range_success() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map 4 pages
-        for i in 0..4 {
-            let page_vaddr = VirtAddr(vaddr + i * PAGE_SIZE);
-            let page_paddr = PhysAddr(paddr + i * PAGE_SIZE);
-            let result = map_page(root, page_vaddr, page_paddr, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-            assert!(result.is_ok(), "map_page in range should succeed");
-        }
-        // Unmap all 4 pages
-        let size = PAGE_SIZE * 4;
-        let unmap_result = unmap_range(root, VirtAddr(vaddr), size, &mut phys_mem, &mut allocator);
-        assert!(unmap_result.is_ok(), "unmap_range should succeed: {:?}", unmap_result.err());
-        // Verify all pages are unmapped
-        for i in 0..4 {
-            let v = VirtAddr(vaddr + i * PAGE_SIZE);
-            assert!(!is_mapped(root, v, &phys_mem), "page {} should be unmapped after unmap_range", i);
-        }
-    }
-
-    #[test]
-    fn test_unmap_range_partial_failure() {
-        // Test unmap_range with a FailureInjector that causes a frame-release failure.
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: true,
-            free_failure_at: 1, // fail on 1st free during rollback
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map 3 of 4 pages
-        for i in 0..3 {
-            let page_vaddr = VirtAddr(vaddr + i * PAGE_SIZE);
-            let page_paddr = PhysAddr(paddr + i * PAGE_SIZE);
-            let result = map_page(root, page_vaddr, page_paddr, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-            assert!(result.is_ok(), "map_page in range should succeed");
-        }
-        // Unmap all 4 pages - may encounter cleanup failure on the first free
-        let size = PAGE_SIZE * 4;
-        let unmap_result = unmap_range(root, VirtAddr(vaddr), size, &mut phys_mem, &mut allocator);
-        // The test ensures no panic and the error model is maintained
-        // Verify the failure counter was incremented if a cleanup failure occurred
-        if let Err(PagingError::CleanupFailed(ce)) = unmap_result {
-            assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-        } else {
-            // No cleanup failure; counter may still be incremented for other reasons
-            assert!(unmap_result.is_ok() || allocator.failure_count() > 0, "unmap should succeed or report cleanup failure");
-        }
-        // Verify the mapping state after unmap attempt
-        for i in 0..4 {
-            let v = VirtAddr(vaddr + i * PAGE_SIZE);
-            // Some pages may still be mapped depending on rollback behavior
-            let mapped = is_mapped(root, v, &phys_mem);
-            // At minimum, the last page (i=3) was never mapped
-            if i == 3 {
-                assert!(!mapped, "page 3 was never mapped");
+    fn map_page_invalid_frame_reports_cleanup_and_releases_prior_frames() {
+        for (invalid, expected_free_error) in [
+            (PhysAddr(0x1001), AllocError::InvalidAlignment),
+            (PhysAddr(MAX_PHYS_ADDR), AllocError::OutOfBounds),
+        ] {
+            for invalid_index in 0..=1usize {
+                let mut harness = TestHarness::new();
+                harness
+                    .allocator
+                    .inject_invalid_frame(invalid_index, invalid);
+                harness.controller.arm(&[]);
+                let result = map_page(
+                    harness.root,
+                    VirtAddr(VADDR_4K_PAGE),
+                    PhysAddr(PADDR_4K_BASE),
+                    leaf_flags(),
+                    &mut harness.memory,
+                    &mut harness.allocator,
+                );
+                match result {
+                    Err(PagingError::CleanupFailed(cleanup)) => {
+                        assert_eq!(cleanup.original, PagingErrorKind::InvalidFrame);
+                        assert_eq!(cleanup.kind, CleanupKind::FreeFrame(invalid));
+                        assert_eq!(cleanup.detail, expected_free_error as u64);
+                        assert_eq!(cleanup.frame, Some(invalid));
+                    }
+                    other => panic!("expected CleanupFailed, got {other:?}"),
+                }
+                assert_eq!(harness.allocator.owned_count(), 1);
+                assert!(harness.allocator.is_owned(harness.root));
+                assert!(!harness.allocator.is_owned(PhysAddr(PAGE_SIZE)));
+                assert_eq!(harness.allocator.free_frame_count(), TEST_FRAMES - 1);
+                assert_eq!(harness.allocator.double_free_attempts, 0);
+                assert_eq!(
+                    harness
+                        .memory
+                        .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+                    0
+                );
+                assert_eq!(
+                    harness.controller.operation(FailureOp::Allocate).attempts,
+                    invalid_index + 1
+                );
+                assert_eq!(
+                    harness.controller.operation(FailureOp::Zero).attempts,
+                    invalid_index
+                );
+                assert_eq!(
+                    harness.controller.operation(FailureOp::Release).attempts,
+                    invalid_index + 1
+                );
+                assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 1);
+                assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+                assert!(harness.controller.triggered_ops().is_empty());
+                assert_eq!(harness.controller.last_failed(), None);
+                assert_eq!(
+                    translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+                    None
+                );
             }
         }
     }
 
     #[test]
-    fn test_unmap_range_multiple_failures() {
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: true,
-            free_failure_at: 2, // fail on 2nd free
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map 2 pages
-        for i in 0..2 {
-            let page_vaddr = VirtAddr(vaddr + i * PAGE_SIZE);
-            let page_paddr = PhysAddr(paddr + i * PAGE_SIZE);
-            let result = map_page(root, page_vaddr, page_paddr, PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-            assert!(result.is_ok(), "map_page should succeed");
-        }
-        // Unmap all 4 pages - may encounter cleanup failures
-        let size = PAGE_SIZE * 4;
-        let unmap_result = unmap_range(root, VirtAddr(vaddr), size, &mut phys_mem, &mut allocator);
-        // Test ensures no panic and error model is maintained
-        assert!(allocator.failure_count() > 0, "failure counter should have been incremented");
-    }
+    fn map_page_accepts_pat_read_only_exec_and_physical_limit_pages() {
+        let mut harness = TestHarness::new();
+        harness.controller.arm(&[]);
 
-    // --- Translation tests with huge pages ---
+        // On a 4 KiB leaf, bit 7 is PAT rather than PS. It must be written as
+        // requested and must not change the translated physical address.
+        let mut pat_flags = leaf_flags();
+        pat_flags.ps = true;
+        assert_eq!(
+            map_page(
+                harness.root,
+                VirtAddr(VADDR_4K_PAGE),
+                PhysAddr(PADDR_4K_BASE),
+                pat_flags,
+                &mut harness.memory,
+                &mut harness.allocator,
+            ),
+            Ok(())
+        );
+        let (_, _, pt, pat_raw) = walk_mapped_4k(&harness, VADDR_4K_PAGE);
+        assert_ne!(pat_raw & BIT7, 0, "4 KiB PAT bit 7 must be preserved");
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(PADDR_4K_BASE + VADDR_4K_OFFSET))
+        );
 
-    #[test]
-    fn test_translate_4kb_page() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(map_result.is_ok(), "map_page should succeed");
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(translated.is_some(), "translate_address of 4KiB mapped page should succeed");
-        assert_eq!(translated.unwrap(), PhysAddr(paddr), "4KiB translation phys should match");
-    }
+        // Read-only executable mappings are permitted; only writable plus
+        // executable violates W^X.
+        let mut ro_exec = PteFlags::kernel_ro();
+        ro_exec.nx = false;
+        let second_vaddr = VADDR_4K_PAGE + PAGE_SIZE;
+        let second_paddr = PADDR_4K_BASE + PAGE_SIZE;
+        assert_eq!(
+            map_page(
+                harness.root,
+                VirtAddr(second_vaddr),
+                PhysAddr(second_paddr),
+                ro_exec,
+                &mut harness.memory,
+                &mut harness.allocator,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(second_vaddr + VADDR_4K_OFFSET),
+                &harness.memory
+            ),
+            Some(PhysAddr(second_paddr + VADDR_4K_OFFSET))
+        );
 
-    #[test]
-    fn test_translate_unmapped_address() {
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize; // unmapped
-        let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-        assert!(translated.is_none(), "translate_address of unmapped vaddr should return None");
-    }
-
-    #[test]
-    fn test_translate_boundary_addresses() {
-        // Test with various virtual addresses
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        // Test with various virtual addresses
-        for &vaddr in &[0x0usize, 0x1000usize, 0x100000usize, 0x7ffff000usize] {
-            let translated = translate_address(root, VirtAddr(vaddr), &phys_mem);
-            // Should not panic; result depends on mapping state
-            // Just verify the function doesn't crash
-            drop(translated);
-        }
-    }
-
-    #[test]
-    fn test_translate_canonical_address_check() {
-        // Test with non-canonical address (high bit set outside 48-bit)
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        // Set bit 63 to make non-canonical
-        let non_canonical_vaddr = VirtAddr(0xFFFF_8000_0000_0000 | 0x100000usize);
-        let translated = translate_address(root, non_canonical_vaddr, &phys_mem);
-        // Non-canonical addresses should not translate
-        // Result depends on implementation; just verify no panic
-        drop(translated);
-    }
-
-    // --- MemoryType serialization tests ---
-
-    #[test]
-    fn test_memory_type_try_to_raw() {
-        // DeviceMemory.try_to_raw() should return None
-        assert!(MemoryType::DeviceMemory.try_to_raw().is_none(),
-            "DeviceMemory.try_to_raw() should return None");
-        // DeviceMemory.to_raw() returns 0 (same as Usable) for backward compatibility
-        assert_eq!(MemoryType::DeviceMemory.to_raw(), 0,
-            "DeviceMemory.to_raw() should return 0");
-        // Usable.try_to_raw() should return Some(0)
-        assert_eq!(MemoryType::Usable.try_to_raw(), Some(0),
-            "Usable.try_to_raw() should return Some(0)");
-        // Other variants should also return Some
-        assert!(MemoryType::Reserved.try_to_raw().is_some(),
-            "Reserved.try_to_raw() should return Some");
-        assert!(MemoryType::AcpiReclaimable.try_to_raw().is_some(),
-            "AcpiReclaimable.try_to_raw() should return Some");
-        assert!(MemoryType::Unknown(42).try_to_raw().is_some(),
-            "Unknown(42).try_to_raw() should return Some(42)");
-    }
-    // --- Huge-page and PAT translation tests ---
-
-    #[test]
-    fn test_translate_4kb_page_with_pat() {
-        // Construct full 4 KiB hierarchy: PML4 â†’ PDPT â†’ PD â†’ PT â†’ PTE
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-
-        // Allocate and set up PDPT (level 2)
-        let pdpt_frame = allocator.allocate_frame().expect("pdpt frame");
-        let pdpt_raw = auralis_memory::Pte::from_phys(pdpt_frame, auralis_memory::pte::PteFlags::present_only()).unwrap().raw;
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, auralis_memory::pml4_index(0x100000usize), auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed for PDPT: {:?}", e);
-        }
-
-        // Allocate and set up PD (level 3)
-        let pd_frame = allocator.allocate_frame().expect("pd frame");
-        let pd_raw = auralis_memory::Pte::from_phys(pd_frame, auralis_memory::pte::PteFlags::present_only()).unwrap().raw;
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, auralis_memory::pdpt_index(0x100000usize), auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed for PD: {:?}", e);
-        }
-
-        // Allocate and set up PT (level 4)
-        let pt_frame = allocator.allocate_frame().expect("pt frame");
-        let pt_raw = auralis_memory::Pte::from_phys(PhysAddr(0x200000usize), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw | (1 << 7); // PAT bit 7
-        let pt_index_val = auralis_memory::pt_index(0x100000usize);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, pt_frame, pt_index_val, auralis_memory::Pte::from_raw(pt_raw),
-        ) {
-            panic!("write_entry failed for leaf PTE: {:?}", e);
-        }
-
-        // Write PDE pointing to PT
-        let pd_index_val = auralis_memory::pd_index(0x100000usize);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, pd_frame, pd_index_val, auralis_memory::Pte::from_raw(pt_raw),
-        ) {
-            panic!("write_entry failed for PDE: {:?}", e);
-        }
-
-        // Write PDPT entry pointing to PD
-        let pdpt_index_val = auralis_memory::pdpt_index(0x100000usize);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, pdpt_frame, pdpt_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed for PDPTE: {:?}", e);
-        }
-
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // PAT bit 7 should not cause translation to fail; verify the physical address
-        assert!(translated.is_some(), "4 KiB translation with PAT bit 7 set should succeed");
-        let translated_paddr = translated.unwrap();
-        assert_eq!(translated_paddr.0, paddr, "translated physical address should match");
+        // Highest 4 KiB page below the 52-bit physical limit.
+        let third_vaddr = VADDR_4K_PAGE + 2 * PAGE_SIZE;
+        let highest_page = MAX_PHYS_ADDR - PAGE_SIZE;
+        assert_eq!(
+            map_page(
+                harness.root,
+                VirtAddr(third_vaddr),
+                PhysAddr(highest_page),
+                leaf_flags(),
+                &mut harness.memory,
+                &mut harness.allocator,
+            ),
+            Ok(())
+        );
+        let highest_raw = harness.memory.setup_read_raw(pt, pt_index(third_vaddr));
+        assert_ne!(highest_raw & (1usize << 51), 0);
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(third_vaddr + PAGE_SIZE - 1),
+                &harness.memory
+            ),
+            Some(PhysAddr(MAX_PHYS_ADDR - 1))
+        );
     }
 
     #[test]
-    fn test_translate_2mib_huge_page_with_pat() {
-        // Construct 2 MiB huge-page hierarchy: PML4 â†’ PDPT â†’ PDE (huge)
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-
-        // Set up PDPT entry (present, points to PD)
-        let pdpt_frame = allocator.allocate_frame().expect("pdpt frame");
-        let pdpt_raw = auralis_memory::Pte::from_phys(pdpt_frame, auralis_memory::pte::PteFlags::present_only()).unwrap().raw;
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, auralis_memory::pml4_index(0x100000usize), auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed for PDPT: {:?}", e);
+    fn map_page_chain_write_failure_rolls_back_every_new_frame() {
+        // Failure at each of the four writes (leaf, two internal links, root
+        // publication) rolls back all three newly allocated frames.
+        for write_index in 0..=3usize {
+            let mut harness = TestHarness::new();
+            harness.controller.arm(&[(FailureOp::Write, write_index)]);
+            let result = map_page(
+                harness.root,
+                VirtAddr(VADDR_4K_PAGE),
+                PhysAddr(PADDR_4K_BASE),
+                leaf_flags(),
+                &mut harness.memory,
+                &mut harness.allocator,
+            );
+            assert_eq!(
+                result,
+                Err(PagingError::Backend(harness.controller.write_error())),
+                "write index {write_index}"
+            );
+            assert_eq!(harness.allocator.owned_count(), 1);
+            assert_eq!(
+                harness
+                    .memory
+                    .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+                0,
+                "failed chain publication must leave root slot clear"
+            );
+            assert_eq!(
+                translate_address(harness.root, VirtAddr(VADDR_4K_PAGE), &harness.memory),
+                None
+            );
+            assert_eq!(harness.allocator.double_free_attempts, 0);
+            let write = harness.controller.operation(FailureOp::Write);
+            assert_eq!(write.attempts, write_index + 1);
+            assert_eq!(write.successes, write_index);
+            assert!(write.triggered);
+            assert_eq!(write.successful_before_failure, Some(write_index));
+            let release = harness.controller.operation(FailureOp::Release);
+            assert_eq!(release.attempts, 3);
+            assert_eq!(release.successes, 3);
+            assert_eq!(
+                harness.controller.operation(FailureOp::Allocate).attempts,
+                3
+            );
+            assert_eq!(harness.controller.operation(FailureOp::Zero).attempts, 3);
+            assert_eq!(harness.controller.last_failed(), Some(FailureOp::Write));
+            assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Write]);
         }
 
-        // Set up PDE with PS=1 and PAT=1 (2 MiB huge page)
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 7);  // PS bit
-        pd_raw |= (1 << 12); // PAT bit
-        // PD index for vaddr 0x100000
-        let pd_index_val = auralis_memory::pd_index(0x100000usize);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed for PDE: {:?}", e);
-        }
-
-        let vaddr = 0x100000usize;
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // 2 MiB translation with PAT bit 12 set should succeed; verify physical address
-        assert!(translated.is_some(), "2 MiB translation with PAT bit 12 set should succeed");
-        let translated_paddr = translated.unwrap();
-        assert_eq!(translated_paddr.0, paddr, "translated physical address should match");
-    }
-
-    #[test]
-    fn test_translate_1gib_huge_page_with_pat() {
-        // Construct 1 GiB huge-page hierarchy: PML4 â†’ PDPTE (huge)
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-
-        // Set up PDPTE with PS=1 and PAT=1 (1 GiB huge page)
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 7);  // PS bit
-        pdpt_raw |= (1 << 12); // PAT bit
-        // PDPTE index for vaddr 0x100000
-        let pdpt_index_val = auralis_memory::pdpt_index(0x100000usize);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed for PDPTE: {:?}", e);
-        }
-
-        let vaddr = 0x100000usize;
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // 1 GiB translation with PAT bit 12 set should succeed; verify physical address
-        assert!(translated.is_some(), "1 GiB translation with PAT bit 12 set should succeed");
-        let translated_paddr = translated.unwrap();
-        assert_eq!(translated_paddr.0, paddr, "translated physical address should match");
-    }
-
-    // --- Comprehensive reserved-bit rejection tests for 2 MiB entries ---
-
-    // 2 MiB PDE reserved alignment bits: 13-20
-    // Test each bit individually to ensure they all cause rejection.
-
-    #[test]
-    fn test_translate_2mib_reserved_bit_13_rejected() {
-        // Setting reserved alignment bit 13 in a 2 MiB PDE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 13); // reserved alignment bit 13
-        pd_raw |= (1 << 7);  // PS bit
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 13 should cause translation to fail
-        assert!(translated.is_none(), "2 MiB translation with reserved bit 13 set should fail");
-    }
-
-    #[test]
-    fn test_translate_2mib_reserved_bit_14_rejected() {
-        // Setting reserved alignment bit 14 in a 2 MiB PDE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 14); // reserved alignment bit 14
-        pd_raw |= (1 << 7);  // PS bit
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 14 should cause translation to fail
-        assert!(translated.is_none(), "2 MiB translation with reserved bit 14 set should fail");
-    }
-
-    #[test]
-    fn test_translate_2mib_reserved_bit_15_rejected() {
-        // Setting reserved alignment bit 15 in a 2 MiB PDE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 15); // reserved alignment bit 15
-        pd_raw |= (1 << 7);  // PS bit
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 15 should cause translation to fail
-        assert!(translated.is_none(), "2 MiB translation with reserved bit 15 set should fail");
-    }
-
-    #[test]
-    fn test_translate_2mib_reserved_bit_16_rejected() {
-        // Setting reserved alignment bit 16 in a 2 MiB PDE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 16); // reserved alignment bit 16
-        pd_raw |= (1 << 7);  // PS bit
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 16 should cause translation to fail
-        assert!(translated.is_none(), "2 MiB translation with reserved bit 16 set should fail");
-    }
-
-    #[test]
-    fn test_translate_2mib_reserved_bit_17_rejected() {
-        // Setting reserved alignment bit 17 in a 2 MiB PDE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 17); // reserved alignment bit 17
-        pd_raw |= (1 << 7);  // PS bit
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 17 should cause translation to fail
-        assert!(translated.is_none(), "2 MiB translation with reserved bit 17 set should fail");
-    }
-
-    #[test]
-    fn test_translate_2mib_reserved_bit_18_rejected() {
-        // Setting reserved alignment bit 18 in a 2 MiB PDE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 18); // reserved alignment bit 18
-        pd_raw |= (1 << 7);  // PS bit
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 18 should cause translation to fail
-        assert!(translated.is_none(), "2 MiB translation with reserved bit 18 set should fail");
-    }
-
-    #[test]
-    fn test_translate_2mib_reserved_bit_19_rejected() {
-        // Setting reserved alignment bit 19 in a 2 MiB PDE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 19); // reserved alignment bit 19
-        pd_raw |= (1 << 7);  // PS bit
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 19 should cause translation to fail
-        assert!(translated.is_none(), "2 MiB translation with reserved bit 19 set should fail");
-    }
-
-    #[test]
-    fn test_translate_2mib_reserved_bit_20_rejected() {
-        // Setting reserved alignment bit 20 in a 2 MiB PDE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let mut pd_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pd_raw |= (1 << 20); // reserved alignment bit 20
-        pd_raw |= (1 << 7);  // PS bit
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pd_index_val, auralis_memory::Pte::from_raw(pd_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 20 should cause translation to fail
-        assert!(translated.is_none(), "2 MiB translation with reserved bit 20 set should fail");
-    }
-
-    // --- Comprehensive reserved-bit rejection tests for 1 GiB entries ---
-
-    // 1 GiB PDPTE reserved alignment bits: 13-29
-    // Test each bit individually to ensure they all cause rejection.
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_13_rejected() {
-        // Setting reserved alignment bit 13 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 13); // reserved alignment bit 13
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 13 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 13 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_14_rejected() {
-        // Setting reserved alignment bit 14 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 14); // reserved alignment bit 14
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 14 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 14 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_15_rejected() {
-        // Setting reserved alignment bit 15 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 15); // reserved alignment bit 15
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 15 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 15 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_16_rejected() {
-        // Setting reserved alignment bit 16 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 16); // reserved alignment bit 16
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 16 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 16 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_17_rejected() {
-        // Setting reserved alignment bit 17 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 17); // reserved alignment bit 17
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 17 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 17 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_18_rejected() {
-        // Setting reserved alignment bit 18 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 18); // reserved alignment bit 18
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 18 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 18 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_19_rejected() {
-        // Setting reserved alignment bit 19 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 19); // reserved alignment bit 19
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 19 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 19 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_20_rejected() {
-        // Setting reserved alignment bit 20 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 20); // reserved alignment bit 20
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 20 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 20 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_21_rejected() {
-        // Setting reserved alignment bit 21 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 21); // reserved alignment bit 21
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 21 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 21 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_22_rejected() {
-        // Setting reserved alignment bit 22 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 22); // reserved alignment bit 22
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 22 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 22 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_23_rejected() {
-        // Setting reserved alignment bit 23 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 23); // reserved alignment bit 23
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 23 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 23 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_24_rejected() {
-        // Setting reserved alignment bit 24 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 24); // reserved alignment bit 24
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 24 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 24 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_25_rejected() {
-        // Setting reserved alignment bit 25 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 25); // reserved alignment bit 25
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 25 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 25 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_26_rejected() {
-        // Setting reserved alignment bit 26 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 26); // reserved alignment bit 26
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 26 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 26 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_27_rejected() {
-        // Setting reserved alignment bit 27 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 27); // reserved alignment bit 27
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 27 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 27 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_28_rejected() {
-        // Setting reserved alignment bit 28 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 28); // reserved alignment bit 28
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 28 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 28 set should fail");
-    }
-
-    #[test]
-    fn test_translate_1gib_reserved_bit_29_rejected() {
-        // Setting reserved alignment bit 29 in a 1 GiB PDPTE should cause rejection.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x400000000usize;
-        let mut pdpt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pdpt_raw |= (1 << 29); // reserved alignment bit 29
-        pdpt_raw |= (1 << 7);  // PS bit
-        let pdpt_index_val = auralis_memory::pdpt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, pdpt_index_val, auralis_memory::Pte::from_raw(pdpt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Reserved bit 29 should cause translation to fail
-        assert!(translated.is_none(), "1 GiB translation with reserved bit 29 set should fail");
-    }
-
-    // --- Out-of-range physical address tests ---
-
-    #[test]
-    fn test_translate_out_of_range_physical_address() {
-        // Translation should fail when the physical address in a PTE exceeds
-        // the supported MAX_PHYS_ADDR range.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        // Set a physical address above MAX_PHYS_ADDR in the leaf PTE
-        let mut pt_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(auralis_memory::MAX_PHYS_ADDR + 0x1000), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        // Write a PT entry with out-of-range physical address
-        let pt_frame = allocator.allocate_frame().expect("pt frame");
-        let pt_index_val = auralis_memory::pt_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, pt_frame, pt_index_val, auralis_memory::Pte::from_raw(pt_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        // Map the PT into the PD
-        let pd_frame = allocator.allocate_frame().expect("pd frame");
-        let pd_index_val = auralis_memory::pd_index(vaddr);
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, pd_frame, pd_index_val, auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(pt_frame.0), auralis_memory::pte::PteFlags::kernel_rw()).unwrap(),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Out-of-range physical address should cause translation to fail
-        assert!(translated.is_none(), "Translation of out-of-range physical address should fail");
-    }
-
-    // --- Non-canonical virtual address tests ---
-
-    #[test]
-    fn test_translate_non_canonical_virtual_address() {
-        // Non-canonical virtual addresses should not translate successfully.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        // Set bit 63 to make non-canonical
-        let non_canonical_vaddr = auralis_memory::VirtAddr(0xFFFF_8000_0000_0000 | 0x100000usize);
-        let translated = auralis_memory::page_table::translate_address(root, non_canonical_vaddr, &phys_mem);
-        // Non-canonical addresses should not translate
-        assert!(translated.is_none(), "Non-canonical virtual address should not translate");
-    }
-
-    // --- Page-table hierarchy integrity tests ---
-
-    #[test]
-    fn test_invalid_pml4_huge_page_entry() {
-        // PML4 entry should not be a huge page; translation should fail.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Set PML4 entry as huge page (PS=1 at bit 7)
-        let mut pml4_raw = auralis_memory::Pte::from_phys(auralis_memory::PhysAddr(paddr), auralis_memory::pte::PteFlags::kernel_rw()).unwrap().raw;
-        pml4_raw |= (1 << 7); // PS bit - makes it a huge page entry at PML4 level
-        if let Err(e) = auralis_memory::page_table::write_entry(
-            &mut phys_mem, root, auralis_memory::pml4_index(vaddr), auralis_memory::Pte::from_raw(pml4_raw),
-        ) {
-            panic!("write_entry failed: {:?}", e);
-        }
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Huge page at PML4 level should not be allowed for translation
-        assert!(translated.is_none(), "PML4 huge page entry should not translate");
-    }
-
-    #[test]
-    fn test_non_present_entry() {
-        // Entry with present bit clear should not translate.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        // Keep PML4 entry zero (not present) - already the default
-        let translated = auralis_memory::page_table::translate_address(root, auralis_memory::VirtAddr(vaddr), &phys_mem);
-        // Non-present entry should not translate
-        assert!(translated.is_none(), "Non-present entry should not translate");
-    }
-
-    // --- Failure injection tests ---
-
-    #[test]
-    fn test_map_page_allocation_failure() {
-        // Map page should return FrameAllocationFailed when allocator runs out of frames.
-        let injector = FailureInjector {
-            allocate_failure: true,
-            allocate_failure_at: 1, // fail on first allocation
-            ..FailureInjector { allocate_failure: false, allocate_failure_at: usize::MAX, read_failure: false, read_failure_at: usize::MAX, write_failure: false, write_failure_at: usize::MAX, free_failure: false, free_failure_at: usize::MAX, zero_failure: false, zero_failure_at: usize::MAX, failure_counter: 0 }
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Should fail with FrameAllocationFailed, not panic
-        assert!(result.is_err(), "map_page should fail with allocation failure");
+        // Chain write failure plus release failure preserves both and keeps
+        // cleaning up: the first of three frames fails to free, the next two
+        // are released.
+        let mut harness = TestHarness::new();
+        harness
+            .controller
+            .arm(&[(FailureOp::Write, 1), (FailureOp::Release, 0)]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            PhysAddr(PADDR_4K_BASE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let write_error = harness.controller.write_error();
+        let release_error = harness.controller.release_error();
+        let leaked_frame = PhysAddr(PAGE_SIZE);
         match result {
-            Err(auralis_memory::PagingError::FrameAllocationFailed) => {},
-            other => panic!("Expected FrameAllocationFailed, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_map_page_read_failure() {
-        // Map page should propagate read failure from the physical memory backend.
-        let injector = FailureInjector {
-            read_failure: true,
-            read_failure_at: 1, // fail on first read
-            ..FailureInjector { allocate_failure: false, allocate_failure_at: usize::MAX, read_failure: false, read_failure_at: usize::MAX, write_failure: false, write_failure_at: usize::MAX, free_failure: false, free_failure_at: usize::MAX, zero_failure: false, zero_failure_at: usize::MAX, failure_counter: 0 }
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, Some(injector))
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Read failure should propagate as an error, not be silently discarded
-        assert!(result.is_err(), "map_page should fail on read error");
-        // Verify the specific read error variant
-        match result {
-            Err(auralis_memory::PagingError::ReadError) => {},
-            other => panic!("Expected ReadError, got {:?}", other),
-        }
-        // Allocator should not have allocated a new frame since the map failed
-        assert_eq!(allocator.failure_count(), 1, "allocator should have 1 failure");
-    }
-
-    #[test]
-    fn test_map_page_zero_failure() {
-        // Map page should propagate zero-frame failure.
-        let mut allocator = TestAllocator::new(TEST_FRAMES, None);
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // The map_page function zeroes frames; if zero_frame fails, it should
-        // propagate via CleanupFailed. Verify the error path exists.
-        let result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        // Should fail with CleanupFailed when zero_frame fails
-        assert!(result.is_err(), "map_page should fail on zero frame error");
-        // Verify the specific error variant
-        match result {
-            Err(auralis_memory::PagingError::CleanupFailed(ce)) => {
-                // Verify the cleanup error kind is FreeFrame
-                assert_eq!(ce.kind, auralis_memory::page_table::CleanupKind::FreeFrame(PhysAddr(paddr)), "Cleanup kind should be FreeFrame");
+            Err(PagingError::CleanupFailed(cleanup)) => {
+                assert_eq!(cleanup.original, PagingErrorKind::Backend(write_error));
+                assert_eq!(cleanup.kind, CleanupKind::FreeFrame(leaked_frame));
+                assert_eq!(cleanup.detail, release_error as u64);
+                assert_eq!(cleanup.frame, Some(leaked_frame));
             }
-            other => panic!("Expected CleanupFailed, got {:?}", other),
+            other => panic!("expected CleanupFailed, got {other:?}"),
         }
-        // Allocator should not have allocated a new frame since the map failed
-        assert_eq!(allocator.failure_count(), 1, "allocator should have 1 failure");
+        assert_eq!(harness.allocator.owned_count(), 2);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(harness.allocator.is_owned(leaked_frame));
+        assert!(!harness.allocator.is_owned(PhysAddr(2 * PAGE_SIZE)));
+        assert!(!harness.allocator.is_owned(PhysAddr(3 * PAGE_SIZE)));
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 3);
+        assert_eq!(release.successes, 2);
+        assert!(release.triggered);
+        assert_eq!(release.successful_before_failure, Some(0));
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.attempts, 2);
+        assert_eq!(write.successes, 1);
+        assert!(write.triggered);
+        assert_eq!(write.successful_before_failure, Some(1));
     }
 
-    // --- Cleanup error preservation tests ---
+    #[test]
+    fn map_page_existing_chain_write_failure_leaves_first_mapping_intact() {
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        let second_vaddr = VADDR_4K_PAGE + PAGE_SIZE;
+        harness.controller.arm(&[(FailureOp::Write, 0)]);
+        let result = map_page(
+            harness.root,
+            VirtAddr(second_vaddr),
+            PhysAddr(PADDR_4K_BASE + PAGE_SIZE),
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(
+            result,
+            Err(PagingError::Backend(harness.controller.write_error()))
+        );
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            0
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.attempts, 1);
+        assert_eq!(write.successes, 0);
+        assert_eq!(write.successful_before_failure, Some(0));
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(PADDR_4K_BASE + VADDR_4K_OFFSET))
+        );
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(second_vaddr + VADDR_4K_OFFSET),
+                &harness.memory
+            ),
+            None
+        );
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    // --- map_range ---
 
     #[test]
-    fn test_unmap_preserves_cleanup_error() {
-        // Unmap should preserve cleanup errors during rollback.
-        let injector = FailureInjector {
-            allocate_failure: false,
-            allocate_failure_at: usize::MAX,
-            read_failure: false,
-            read_failure_at: usize::MAX,
-            write_failure: false,
-            write_failure_at: usize::MAX,
-            free_failure: true,
-            free_failure_at: 1, // fail on first free
-            zero_failure: false,
-            zero_failure_at: usize::MAX,
-            failure_counter: 0,
-        };
-        let mut allocator = TestAllocator::new(TEST_FRAMES, Some(injector));
-        let mut phys_mem = FailingHostPhysicalMemory::new(TEST_FRAMES * PAGE_SIZE, None)
-            .expect("test memory init");
-        let root = allocator.allocate_frame().expect("root table frame");
-        let vaddr = 0x100000usize;
-        let paddr = 0x200000usize;
-        // Map a page first
-        let map_result = map_page(root, VirtAddr(vaddr), PhysAddr(paddr), PteFlags::kernel_rw(), &mut phys_mem, &mut allocator);
-        assert!(map_result.is_ok(), "map_page should succeed initially");
-        // Now unmap it; the frame release should fail and surface via CleanupFailed
-        let unmap_result = unmap_page(root, VirtAddr(vaddr), &mut phys_mem, &mut allocator);
-        // Should return an error (cleanup failure), not Ok
-        assert!(unmap_result.is_err(), "unmap_page should fail with cleanup error when free fails");
-        match unmap_result {
-            Err(auralis_memory::PagingError::CleanupFailed(ce)) => {
-                // Verify the cleanup error kind and detail are preserved
-                assert_eq!(ce.kind, auralis_memory::page_table::CleanupKind::FreeFrame(auralis_memory::PhysAddr(paddr)), "Cleanup kind should be FreeFrame");
-            }
-            other => panic!("Expected CleanupFailed, got {:?}", other),
+    fn map_range_maps_genuine_multi_page_spanning_pt_boundary() {
+        let mut harness = TestHarness::new();
+        let vaddr_start = 0x001f_f000usize;
+        let paddr_start = 0x0000_0000_0500_0000usize;
+        let size = 4 * PAGE_SIZE;
+        harness.controller.arm(&[]);
+        let result = map_range(
+            harness.root,
+            VirtAddr(vaddr_start),
+            PhysAddr(paddr_start),
+            size,
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(harness.allocator.owned_count(), 5);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        let pml4_raw = harness
+            .memory
+            .setup_read_raw(harness.root, pml4_index(vaddr_start));
+        let pml4 = Pte::from_raw(pml4_raw);
+        assert!(pml4.is_present());
+        let pdpt = pml4.phys_addr();
+        let pdpt_raw = harness.memory.setup_read_raw(pdpt, pdpt_index(vaddr_start));
+        let pd = Pte::from_raw(pdpt_raw).phys_addr();
+        let pd_entry0_raw = harness.memory.setup_read_raw(pd, pd_index(vaddr_start));
+        let pd_entry1_raw = harness
+            .memory
+            .setup_read_raw(pd, pd_index(vaddr_start + 2 * PAGE_SIZE));
+        let pt0 = Pte::from_raw(pd_entry0_raw).phys_addr();
+        let pt1 = Pte::from_raw(pd_entry1_raw).phys_addr();
+        assert_ne!(pt0, pt1, "pages across 2 MiB boundary need distinct PTs");
+        assert_eq!(pt_index(vaddr_start), 511);
+        assert_eq!(pt_index(vaddr_start + PAGE_SIZE), 0);
+        assert_eq!(
+            harness.memory.setup_read_raw(pt0, 511),
+            Pte::from_phys(PhysAddr(paddr_start), leaf_flags())
+                .unwrap()
+                .raw
+        );
+        for index in 0..3 {
+            let paddr = paddr_start + (index + 1) * PAGE_SIZE;
+            let raw = harness.memory.setup_read_raw(pt1, index);
+            assert_eq!(
+                raw,
+                Pte::from_phys(PhysAddr(paddr), leaf_flags()).unwrap().raw,
+                "PT1 entry {index}"
+            );
         }
+        assert_eq!(harness.memory.count_nonzero_entries(pt0), 1);
+        assert_eq!(harness.memory.count_nonzero_entries(pt1), 3);
+        assert_eq!(harness.memory.count_nonzero_entries(pd), 2);
+
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 12);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 8);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            4
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Zero).attempts, 4);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert!(harness.controller.triggered_ops().is_empty());
+
+        for page in 0..4usize {
+            let page_vaddr = vaddr_start + page * PAGE_SIZE;
+            let page_paddr = paddr_start + page * PAGE_SIZE;
+            assert_eq!(
+                translate_address(
+                    harness.root,
+                    VirtAddr(page_vaddr + VADDR_4K_OFFSET),
+                    &harness.memory
+                ),
+                Some(PhysAddr(page_paddr + VADDR_4K_OFFSET)),
+                "page {page}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_range_accepts_canonical_and_physical_boundary_pages() {
+        let mut harness = TestHarness::new();
+        let physical = 0x0000_0000_0020_0000usize;
+
+        // Last user-space page.
+        let last_user_page = 0x0000_7fff_ffff_f000usize;
+        map_test_range(&mut harness, last_user_page, physical, PAGE_SIZE);
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(last_user_page + 0x123),
+                &harness.memory
+            ),
+            Some(PhysAddr(physical + 0x123))
+        );
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_range(
+                harness.root,
+                VirtAddr(last_user_page),
+                PAGE_SIZE,
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+
+        // First kernel-space page.
+        let first_kernel_page = 0xffff_8000_0000_0000usize;
+        map_test_range(&mut harness, first_kernel_page, physical, PAGE_SIZE);
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(first_kernel_page + 0x456),
+                &harness.memory
+            ),
+            Some(PhysAddr(physical + 0x456))
+        );
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_range(
+                harness.root,
+                VirtAddr(first_kernel_page),
+                PAGE_SIZE,
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+
+        // Physical range ending exactly at MAX_PHYS_ADDR.
+        let vaddr = 0x0000_0000_0040_0000usize;
+        let paddr = MAX_PHYS_ADDR - 2 * PAGE_SIZE;
+        map_test_range(&mut harness, vaddr, paddr, 2 * PAGE_SIZE);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr + 0x10), &harness.memory),
+            Some(PhysAddr(paddr + 0x10))
+        );
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(vaddr + PAGE_SIZE + (PAGE_SIZE - 1)),
+                &harness.memory
+            ),
+            Some(PhysAddr(MAX_PHYS_ADDR - 1))
+        );
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_range(
+                harness.root,
+                VirtAddr(vaddr),
+                2 * PAGE_SIZE,
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn map_range_rejects_invalid_inputs_without_side_effects() {
+        let mut harness = TestHarness::new();
+        let mut not_present = leaf_flags();
+        not_present.present = false;
+        let mut write_execute = leaf_flags();
+        write_execute.nx = false;
+        let valid_vaddr = 0x0000_0000_0040_0000usize;
+        let valid_paddr = 0x0000_0000_0030_0000usize;
+        let root = harness.root;
+
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            valid_vaddr,
+            valid_paddr,
+            0,
+            leaf_flags(),
+            PagingError::ZeroSize,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            valid_vaddr,
+            valid_paddr,
+            PAGE_SIZE + 1,
+            leaf_flags(),
+            PagingError::MisalignedSize,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            valid_vaddr + 1,
+            valid_paddr,
+            PAGE_SIZE,
+            leaf_flags(),
+            PagingError::MisalignedAddress,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            valid_vaddr,
+            valid_paddr + 1,
+            PAGE_SIZE,
+            leaf_flags(),
+            PagingError::MisalignedAddress,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            0x0000_8000_0000_0000,
+            valid_paddr,
+            PAGE_SIZE,
+            leaf_flags(),
+            PagingError::NonCanonicalAddress,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            0x0000_7fff_ffff_f000,
+            valid_paddr,
+            2 * PAGE_SIZE,
+            leaf_flags(),
+            PagingError::NonCanonicalAddress,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            0xffff_ffff_ffff_f000,
+            valid_paddr,
+            2 * PAGE_SIZE,
+            leaf_flags(),
+            PagingError::AddressOverflow,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            valid_vaddr,
+            MAX_PHYS_ADDR,
+            PAGE_SIZE,
+            leaf_flags(),
+            PagingError::PhysicalAddressOutOfRange,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            valid_vaddr,
+            MAX_PHYS_ADDR - PAGE_SIZE,
+            2 * PAGE_SIZE,
+            leaf_flags(),
+            PagingError::PhysicalAddressOutOfRange,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            PhysAddr(0x1001),
+            valid_vaddr,
+            valid_paddr,
+            PAGE_SIZE,
+            leaf_flags(),
+            PagingError::InvalidRoot,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            PhysAddr(MAX_PHYS_ADDR),
+            valid_vaddr,
+            valid_paddr,
+            PAGE_SIZE,
+            leaf_flags(),
+            PagingError::InvalidRoot,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            valid_vaddr,
+            valid_paddr,
+            PAGE_SIZE,
+            not_present,
+            PagingError::InvalidFlags,
+        );
+        assert_rejected_map_range(
+            &mut harness,
+            root,
+            valid_vaddr,
+            valid_paddr,
+            PAGE_SIZE,
+            write_execute,
+            PagingError::WriteExecuteConflict,
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(valid_vaddr)),
+            0
+        );
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn map_range_overlap_rolls_back_new_pages_and_preserves_existing_mapping() {
+        let mut harness = TestHarness::new();
+        let vaddr = 0x0000_0000_0040_0000usize;
+        let existing_vaddr = vaddr + PAGE_SIZE;
+        let existing_paddr = 0x0000_0000_0030_0000usize;
+        let new_paddr = 0x0000_0000_0050_0000usize;
+        map_test_page(&mut harness, existing_vaddr, existing_paddr);
+        let (_, _, pt, existing_leaf) = walk_mapped_4k(&harness, existing_vaddr);
+        assert_eq!(harness.allocator.owned_count(), 4);
+
+        harness.controller.arm(&[]);
+        let result = map_range(
+            harness.root,
+            VirtAddr(vaddr),
+            PhysAddr(new_paddr),
+            2 * PAGE_SIZE,
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Err(PagingError::AlreadyMapped));
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        // Page 0 maps with 4 reads and 1 write; page 1 collides after reading
+        // the same chain and the leaf. Rollback unmaps page 0: 4 traversal
+        // reads, 1 leaf-clear write, and a 2-entry PT scan stopping at page 1.
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 14);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 2);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            0
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Zero).attempts, 0);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr + 0x77), &harness.memory),
+            None,
+            "newly mapped colliding page must be rolled back"
+        );
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(existing_vaddr + 0x77),
+                &harness.memory
+            ),
+            Some(PhysAddr(existing_paddr + 0x77))
+        );
+        assert_eq!(
+            harness.memory.setup_read_raw(pt, pt_index(existing_vaddr)),
+            existing_leaf
+        );
+        assert_eq!(harness.memory.setup_read_raw(pt, pt_index(vaddr)), 0);
+
+        // A range fully colliding with an existing mapping performs no writes.
+        harness.controller.arm(&[]);
+        let result = map_range(
+            harness.root,
+            VirtAddr(existing_vaddr),
+            PhysAddr(new_paddr),
+            PAGE_SIZE,
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(result, Err(PagingError::AlreadyMapped));
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            0
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Zero).attempts, 0);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert_eq!(
+            harness.memory.setup_read_raw(pt, pt_index(existing_vaddr)),
+            existing_leaf
+        );
+    }
+
+    #[test]
+    fn map_range_partial_failure_rolls_back_multiple_successful_pages() {
+        let mut harness = TestHarness::new();
+        let vaddr_start = 0x001f_f000usize;
+        let paddr_start = 0x0000_0000_0500_0000usize;
+        let size = 4 * PAGE_SIZE;
+        harness.controller.arm(&[(FailureOp::Write, 6)]);
+        let result = map_range(
+            harness.root,
+            VirtAddr(vaddr_start),
+            PhysAddr(paddr_start),
+            size,
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let write_error = harness.controller.write_error();
+        assert_eq!(result, Err(PagingError::Backend(write_error)));
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(harness.allocator.free_frame_count(), TEST_FRAMES - 1);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(vaddr_start)),
+            0,
+            "root entry must be clear after rollback"
+        );
+
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.fail_at, Some(6));
+        assert_eq!(write.attempts, 13);
+        assert_eq!(write.successes, 12);
+        assert!(write.triggered);
+        assert_eq!(write.successful_before_failure, Some(6));
+        assert_eq!(harness.controller.last_failed(), Some(FailureOp::Write));
+        assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Write]);
+        let allocate = harness.controller.operation(FailureOp::Allocate);
+        assert_eq!(allocate.attempts, 4);
+        assert_eq!(allocate.successes, 4);
+        assert!(!allocate.triggered);
+        let zero = harness.controller.operation(FailureOp::Zero);
+        assert_eq!(zero.attempts, 4);
+        assert_eq!(zero.successes, 4);
+        assert!(!zero.triggered);
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 4);
+        assert_eq!(release.successes, 4);
+        assert!(!release.triggered);
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 2066);
+        assert!(!harness.controller.operation(FailureOp::Read).triggered);
+
+        for page in 0..4usize {
+            assert_eq!(
+                translate_address(
+                    harness.root,
+                    VirtAddr(vaddr_start + page * PAGE_SIZE),
+                    &harness.memory
+                ),
+                None,
+                "page {page} must not remain mapped"
+            );
+        }
+    }
+
+    #[test]
+    fn map_range_rollback_read_failure_preserves_both_errors() {
+        let mut harness = TestHarness::new();
+        let vaddr_start = 0x001f_f000usize;
+        let paddr_start = 0x0000_0000_0500_0000usize;
+        let size = 4 * PAGE_SIZE;
+        harness
+            .controller
+            .arm(&[(FailureOp::Write, 6), (FailureOp::Read, 8)]);
+        let result = map_range(
+            harness.root,
+            VirtAddr(vaddr_start),
+            PhysAddr(paddr_start),
+            size,
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let write_error = harness.controller.write_error();
+        let read_error = harness.controller.read_error();
+        match result {
+            Err(PagingError::RollbackFailed(combined)) => {
+                assert_eq!(combined.first, PagingErrorKind::Backend(write_error));
+                assert_eq!(combined.first_cleanup, None);
+                assert_eq!(combined.second, PagingErrorKind::Backend(read_error));
+                assert_eq!(combined.second_cleanup, None);
+            }
+            other => panic!("expected RollbackFailed, got {other:?}"),
+        }
+
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(harness.allocator.is_owned(PhysAddr(PAGE_SIZE)));
+        assert!(harness.allocator.is_owned(PhysAddr(2 * PAGE_SIZE)));
+        assert!(harness.allocator.is_owned(PhysAddr(3 * PAGE_SIZE)));
+        assert!(!harness.allocator.is_owned(PhysAddr(4 * PAGE_SIZE)));
+
+        // Rollback of page 0 fails on its first read, then rollback of page 1
+        // proceeds: 4 traversal reads, 512-entry PT scan, 1-entry PD scan, and
+        // two writes (leaf clear + PD entry clear) before freeing the PT.
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.successful_before_failure, Some(6));
+        assert_eq!(write.attempts, 9);
+        assert_eq!(write.successes, 8);
+        assert!(write.triggered);
+        let read = harness.controller.operation(FailureOp::Read);
+        assert_eq!(read.successful_before_failure, Some(8));
+        assert!(read.triggered);
+        assert_eq!(read.attempts, 526);
+        assert_eq!(read.successes, 525);
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 1);
+        assert_eq!(release.successes, 1);
+        assert!(!release.triggered);
+        assert_eq!(
+            harness.controller.triggered_ops(),
+            vec![FailureOp::Write, FailureOp::Read]
+        );
+        assert_eq!(harness.controller.last_failed(), Some(FailureOp::Read));
+
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(vaddr_start + VADDR_4K_OFFSET),
+                &harness.memory
+            ),
+            Some(PhysAddr(paddr_start + VADDR_4K_OFFSET)),
+            "page 0 remains mapped because rollback could not read it"
+        );
+        for page in 1..4usize {
+            assert_eq!(
+                translate_address(
+                    harness.root,
+                    VirtAddr(vaddr_start + page * PAGE_SIZE),
+                    &harness.memory
+                ),
+                None,
+                "page {page} must not be mapped"
+            );
+        }
+    }
+
+    #[test]
+    fn map_range_rollback_release_cleanup_failure_preserves_both_errors() {
+        let mut harness = TestHarness::new();
+        let vaddr_start = 0x001f_f000usize;
+        let paddr_start = 0x0000_0000_0500_0000usize;
+        let size = 4 * PAGE_SIZE;
+        harness
+            .controller
+            .arm(&[(FailureOp::Write, 6), (FailureOp::Release, 0)]);
+        let result = map_range(
+            harness.root,
+            VirtAddr(vaddr_start),
+            PhysAddr(paddr_start),
+            size,
+            leaf_flags(),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let write_error = harness.controller.write_error();
+        let release_error = harness.controller.release_error();
+        let leaked_pt = PhysAddr(3 * PAGE_SIZE);
+        match result {
+            Err(PagingError::RollbackFailed(combined)) => {
+                assert_eq!(combined.first, PagingErrorKind::Backend(write_error));
+                assert_eq!(combined.first_cleanup, None);
+                assert_eq!(
+                    combined.second,
+                    PagingErrorKind::FrameFreeFailed(release_error)
+                );
+                let cleanup = combined
+                    .second_cleanup
+                    .expect("rollback cleanup failure must be preserved");
+                assert_eq!(
+                    cleanup.original,
+                    PagingErrorKind::FrameFreeFailed(release_error)
+                );
+                assert_eq!(cleanup.kind, CleanupKind::FreeFrame(leaked_pt));
+                assert_eq!(cleanup.detail, release_error as u64);
+                assert_eq!(cleanup.frame, Some(leaked_pt));
+            }
+            other => panic!("expected RollbackFailed, got {other:?}"),
+        }
+
+        assert_eq!(harness.allocator.owned_count(), 2);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(harness.allocator.is_owned(leaked_pt));
+        assert!(!harness.allocator.is_owned(PhysAddr(PAGE_SIZE)));
+        assert!(!harness.allocator.is_owned(PhysAddr(2 * PAGE_SIZE)));
+        assert!(!harness.allocator.is_owned(PhysAddr(4 * PAGE_SIZE)));
+        for page in 0..4usize {
+            assert_eq!(
+                translate_address(
+                    harness.root,
+                    VirtAddr(vaddr_start + page * PAGE_SIZE),
+                    &harness.memory
+                ),
+                None,
+                "page {page} leaf must be absent or unreachable"
+            );
+        }
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(vaddr_start)),
+            0,
+            "all reachable empty ancestors were reclaimed"
+        );
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 4);
+        assert_eq!(release.successes, 3);
+        assert!(release.triggered);
+        assert_eq!(release.successful_before_failure, Some(0));
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.attempts, 13);
+        assert_eq!(write.successes, 12);
+        assert_eq!(write.successful_before_failure, Some(6));
+        assert_eq!(
+            harness.controller.triggered_ops(),
+            vec![FailureOp::Write, FailureOp::Release]
+        );
+        assert_eq!(harness.controller.last_failed(), Some(FailureOp::Release));
+    }
+
+    // --- unmap_page ---
+
+    #[test]
+    fn unmap_page_reclaims_empty_chain_and_preserves_shared_tables() {
+        // Single page owns a full chain; unmapping reclaims every table below
+        // the root.
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        let (pdpt, pd, pt, _) = walk_mapped_4k(&harness, VADDR_4K_PAGE);
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(VADDR_4K_PAGE),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(!harness.allocator.is_owned(pdpt));
+        assert!(!harness.allocator.is_owned(pd));
+        assert!(!harness.allocator.is_owned(pt));
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+            0
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            None
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 4);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 3);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Release).successes,
+            3
+        );
+        assert!(harness.controller.triggered_ops().is_empty());
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // Two pages in one PT: unmapping the first keeps the shared PT and
+        // all ancestors; unmapping the second reclaims the whole chain.
+        let mut harness = TestHarness::new();
+        let vaddr_a = 0x0000_0000_0040_0000usize;
+        let vaddr_b = vaddr_a + PAGE_SIZE;
+        map_test_page(&mut harness, vaddr_a, PADDR_4K_BASE);
+        map_test_page(&mut harness, vaddr_b, PADDR_4K_BASE + PAGE_SIZE);
+        let (_, _, pt, leaf_b) = walk_mapped_4k(&harness, vaddr_b);
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(vaddr_a),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert!(harness.allocator.is_owned(pt));
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(harness.memory.setup_read_raw(pt, pt_index(vaddr_b)), leaf_b);
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(vaddr_b + VADDR_4K_OFFSET),
+                &harness.memory
+            ),
+            Some(PhysAddr(PADDR_4K_BASE + PAGE_SIZE + VADDR_4K_OFFSET))
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr_a), &harness.memory),
+            None
+        );
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(vaddr_b),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 3);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 4);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // Two pages in separate PTs under one PD: unmapping the first frees
+        // only its PT; ancestors stay while the second PT is still populated.
+        let mut harness = TestHarness::new();
+        let vaddr_a = 0x0000_0000_0040_0000usize;
+        let vaddr_b = vaddr_a + 2 * 1024 * 1024;
+        map_test_page(&mut harness, vaddr_a, PADDR_4K_BASE);
+        map_test_page(&mut harness, vaddr_b, PADDR_4K_BASE + 2 * PAGE_SIZE);
+        let (_, pd, pt_a, _) = walk_mapped_4k(&harness, vaddr_a);
+        let (_, _, pt_b, _) = walk_mapped_4k(&harness, vaddr_b);
+        assert_ne!(pt_a, pt_b);
+        assert_eq!(harness.allocator.owned_count(), 5);
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(vaddr_a),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert!(!harness.allocator.is_owned(pt_a));
+        assert!(harness.allocator.is_owned(pt_b));
+        assert!(harness.allocator.is_owned(pd));
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 1);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr_b + 0x55), &harness.memory),
+            Some(PhysAddr(PADDR_4K_BASE + 2 * PAGE_SIZE + 0x55))
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr_a), &harness.memory),
+            None
+        );
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(vaddr_b),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 3);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn unmap_page_already_unmapped_is_noop() {
+        let mut harness = TestHarness::new();
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(VADDR_4K_PAGE),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 1);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // An existing hierarchy with an absent leaf is also a no-op.
+        let mut harness = TestHarness::new();
+        let fixture = setup_four_kib(&mut harness, VADDR_4K, PADDR_4K_BASE, 0);
+        harness
+            .memory
+            .setup_write_raw(fixture.pt, pt_index(VADDR_4K), 0);
+        let owned = harness.allocator.owned_count();
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(VADDR_4K_PAGE),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), owned);
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 4);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(harness.memory.count_nonzero_entries(harness.root), 1);
+        assert_eq!(harness.memory.count_nonzero_entries(fixture.pdpt), 1);
+        assert_eq!(harness.memory.count_nonzero_entries(fixture.pd), 1);
+        assert_eq!(harness.memory.count_nonzero_entries(fixture.pt), 0);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // Repeating a successful unmap after full reclamation is a no-op.
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(VADDR_4K_PAGE),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(VADDR_4K_PAGE),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 1);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn unmap_page_rejects_invalid_and_huge_targets_without_mutation() {
+        let mut harness = TestHarness::new();
+        let invalid_cases = [
+            (PhysAddr(0x1001), VADDR_4K_PAGE, PagingError::InvalidRoot),
+            (
+                PhysAddr(MAX_PHYS_ADDR),
+                VADDR_4K_PAGE,
+                PagingError::InvalidRoot,
+            ),
+            (
+                harness.root,
+                VADDR_4K_PAGE + 1,
+                PagingError::MisalignedAddress,
+            ),
+            (
+                harness.root,
+                0x0000_8000_0000_0000,
+                PagingError::NonCanonicalAddress,
+            ),
+        ];
+        for (root, vaddr, expected) in invalid_cases {
+            harness.controller.arm(&[]);
+            let result = unmap_page(
+                root,
+                VirtAddr(vaddr),
+                &mut harness.memory,
+                &mut harness.allocator,
+            );
+            assert_eq!(result, Err(expected));
+            assert_eq!(harness.allocator.owned_count(), 1);
+            assert_all_operations_untouched(&harness.controller);
+        }
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // 2 MiB huge leaf.
+        let mut huge2m = TestHarness::new();
+        let fixture = setup_two_mib(&mut huge2m, VADDR_2M, PADDR_2M_BASE, PAT_HUGE_BIT);
+        let huge_raw_before = huge2m.memory.setup_read_raw(fixture.pd, pd_index(VADDR_2M));
+        let owned = huge2m.allocator.owned_count();
+        huge2m.controller.arm(&[]);
+        let page = VADDR_2M & !(PAGE_SIZE - 1);
+        assert_eq!(
+            unmap_page(
+                huge2m.root,
+                VirtAddr(page),
+                &mut huge2m.memory,
+                &mut huge2m.allocator
+            ),
+            Err(PagingError::UnexpectedHugePage)
+        );
+        assert_eq!(huge2m.allocator.owned_count(), owned);
+        assert_eq!(huge2m.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(huge2m.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(
+            huge2m.memory.setup_read_raw(fixture.pd, pd_index(VADDR_2M)),
+            huge_raw_before
+        );
+        assert_eq!(
+            translate_address(huge2m.root, VirtAddr(VADDR_2M), &huge2m.memory),
+            Some(PhysAddr(PADDR_2M_BASE + VADDR_2M_OFFSET))
+        );
+        assert_eq!(huge2m.allocator.double_free_attempts, 0);
+
+        // 1 GiB huge leaf.
+        let mut huge1g = TestHarness::new();
+        let fixture = setup_one_gib(&mut huge1g, VADDR_1G, PADDR_1G_BASE, PAT_HUGE_BIT);
+        let huge_raw_before = huge1g
+            .memory
+            .setup_read_raw(fixture.pdpt, pdpt_index(VADDR_1G));
+        let owned = huge1g.allocator.owned_count();
+        huge1g.controller.arm(&[]);
+        let page = VADDR_1G & !(PAGE_SIZE - 1);
+        assert_eq!(
+            unmap_page(
+                huge1g.root,
+                VirtAddr(page),
+                &mut huge1g.memory,
+                &mut huge1g.allocator
+            ),
+            Err(PagingError::UnexpectedHugePage)
+        );
+        assert_eq!(huge1g.allocator.owned_count(), owned);
+        assert_eq!(huge1g.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(huge1g.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(
+            huge1g
+                .memory
+                .setup_read_raw(fixture.pdpt, pdpt_index(VADDR_1G)),
+            huge_raw_before
+        );
+        assert_eq!(
+            translate_address(huge1g.root, VirtAddr(VADDR_1G), &huge1g.memory),
+            Some(PhysAddr(PADDR_1G_BASE + VADDR_1G_OFFSET))
+        );
+        assert_eq!(huge1g.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn unmap_page_leaf_read_and_write_failures_do_not_mutate() {
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        let owned = harness.allocator.owned_count();
+
+        harness.controller.arm(&[(FailureOp::Read, 2)]);
+        let result = unmap_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(
+            result,
+            Err(PagingError::Backend(harness.controller.read_error()))
+        );
+        assert_eq!(harness.allocator.owned_count(), owned);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 0);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        let read = harness.controller.operation(FailureOp::Read);
+        assert_eq!(read.attempts, 3);
+        assert_eq!(read.successes, 2);
+        assert!(read.triggered);
+        assert_eq!(read.successful_before_failure, Some(2));
+        assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Read]);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(PADDR_4K_BASE + VADDR_4K_OFFSET))
+        );
+
+        harness.controller.arm(&[(FailureOp::Write, 0)]);
+        let result = unmap_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(
+            result,
+            Err(PagingError::Backend(harness.controller.write_error()))
+        );
+        assert_eq!(harness.allocator.owned_count(), owned);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.attempts, 1);
+        assert_eq!(write.successes, 0);
+        assert!(write.triggered);
+        assert_eq!(write.successful_before_failure, Some(0));
+        assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Write]);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            Some(PhysAddr(PADDR_4K_BASE + VADDR_4K_OFFSET))
+        );
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn unmap_page_release_failure_preserves_cleanup_and_continues_reclamation() {
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        let (pdpt, pd, pt, _) = walk_mapped_4k(&harness, VADDR_4K_PAGE);
+        harness.controller.arm(&[(FailureOp::Release, 1)]);
+        let result = unmap_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let release_error = harness.controller.release_error();
+        match result {
+            Err(PagingError::CleanupFailed(cleanup)) => {
+                assert_eq!(
+                    cleanup.original,
+                    PagingErrorKind::FrameFreeFailed(release_error)
+                );
+                assert_eq!(cleanup.kind, CleanupKind::FreeFrame(pd));
+                assert_eq!(cleanup.detail, release_error as u64);
+                assert_eq!(cleanup.frame, Some(pd));
+            }
+            other => panic!("expected CleanupFailed, got {other:?}"),
+        }
+        assert_eq!(harness.allocator.owned_count(), 2);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(harness.allocator.is_owned(pd));
+        assert!(!harness.allocator.is_owned(pdpt));
+        assert!(!harness.allocator.is_owned(pt));
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(VADDR_4K_PAGE)),
+            0,
+            "cleanup continued past the failed release and reclaimed empty ancestors"
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            None
+        );
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 3);
+        assert_eq!(release.successes, 2);
+        assert!(release.triggered);
+        assert_eq!(release.successful_before_failure, Some(1));
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 4);
+        assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Release]);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // A retry sees the cleared root and is a no-op; it must not free the
+        // still-owned orphaned frame a second time.
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_page(
+                harness.root,
+                VirtAddr(VADDR_4K_PAGE),
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 2);
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 1);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn unmap_page_cleanup_read_and_parent_write_failures_are_reported() {
+        // Read failure while scanning the empty PT after the leaf was cleared.
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        let (_, _, pt, _) = walk_mapped_4k(&harness, VADDR_4K_PAGE);
+        harness.controller.arm(&[(FailureOp::Read, 4)]);
+        let result = unmap_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let read_error = harness.controller.read_error();
+        match result {
+            Err(PagingError::CleanupFailed(cleanup)) => {
+                assert_eq!(cleanup.original, PagingErrorKind::Backend(read_error));
+                assert_eq!(cleanup.kind, CleanupKind::ReadEntry(pt, 0));
+                assert_eq!(cleanup.detail, read_error as u64);
+                assert_eq!(cleanup.frame, Some(pt));
+            }
+            other => panic!("expected CleanupFailed, got {other:?}"),
+        }
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert!(harness.allocator.is_owned(pt));
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 1);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        let read = harness.controller.operation(FailureOp::Read);
+        assert_eq!(read.attempts, 5);
+        assert_eq!(read.successes, 4);
+        assert!(read.triggered);
+        assert_eq!(read.successful_before_failure, Some(4));
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            None,
+            "leaf was cleared before cleanup read failed"
+        );
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+
+        // Write failure clearing the parent entry after the empty PT was
+        // detected.
+        let mut harness = TestHarness::new();
+        map_test_page(&mut harness, VADDR_4K_PAGE, PADDR_4K_BASE);
+        let (_, pd, pt, _) = walk_mapped_4k(&harness, VADDR_4K_PAGE);
+        harness.controller.arm(&[(FailureOp::Write, 1)]);
+        let result = unmap_page(
+            harness.root,
+            VirtAddr(VADDR_4K_PAGE),
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let write_error = harness.controller.write_error();
+        match result {
+            Err(PagingError::CleanupFailed(cleanup)) => {
+                assert_eq!(cleanup.original, PagingErrorKind::Backend(write_error));
+                assert_eq!(
+                    cleanup.kind,
+                    CleanupKind::WriteEntry(pd, pd_index(VADDR_4K_PAGE))
+                );
+                assert_eq!(cleanup.detail, write_error as u64);
+                assert_eq!(cleanup.frame, Some(pt));
+            }
+            other => panic!("expected CleanupFailed, got {other:?}"),
+        }
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert!(harness.allocator.is_owned(pt));
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.attempts, 2);
+        assert_eq!(write.successes, 1);
+        assert!(write.triggered);
+        assert_eq!(write.successful_before_failure, Some(1));
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(VADDR_4K), &harness.memory),
+            None
+        );
+        assert_ne!(
+            harness.memory.setup_read_raw(pd, pd_index(VADDR_4K_PAGE)),
+            0,
+            "failed parent clear leaves the empty PT still linked"
+        );
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    // --- unmap_range ---
+
+    #[test]
+    fn unmap_range_reclaims_multi_page_spanning_tables() {
+        let mut harness = TestHarness::new();
+        let vaddr_start = 0x001f_f000usize;
+        let paddr_start = 0x0000_0000_0500_0000usize;
+        let size = 4 * PAGE_SIZE;
+        map_test_range(&mut harness, vaddr_start, paddr_start, size);
+        assert_eq!(harness.allocator.owned_count(), 5);
+        harness.controller.arm(&[]);
+        assert_eq!(
+            unmap_range(
+                harness.root,
+                VirtAddr(vaddr_start),
+                size,
+                &mut harness.memory,
+                &mut harness.allocator
+            ),
+            Ok(())
+        );
+        assert_eq!(harness.allocator.owned_count(), 1);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(vaddr_start)),
+            0
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Read).attempts, 2071);
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 8);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Allocate).attempts,
+            0
+        );
+        assert_eq!(harness.controller.operation(FailureOp::Zero).attempts, 0);
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 4);
+        assert_eq!(
+            harness.controller.operation(FailureOp::Release).successes,
+            4
+        );
+        assert!(harness.controller.triggered_ops().is_empty());
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        for page in 0..4usize {
+            assert_eq!(
+                translate_address(
+                    harness.root,
+                    VirtAddr(vaddr_start + page * PAGE_SIZE),
+                    &harness.memory
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn unmap_range_rejects_invalid_inputs_without_mutation() {
+        let mut harness = TestHarness::new();
+        let vaddr = 0x0000_0000_0040_0000usize;
+        let paddr = 0x0000_0000_0030_0000usize;
+        map_test_page(&mut harness, vaddr, paddr);
+        let owned = harness.allocator.owned_count();
+        let root_raw = harness
+            .memory
+            .setup_read_raw(harness.root, pml4_index(vaddr));
+        let root = harness.root;
+
+        assert_rejected_unmap_range(
+            &mut harness,
+            PhysAddr(0x1001),
+            vaddr,
+            PAGE_SIZE,
+            PagingError::InvalidRoot,
+        );
+        assert_rejected_unmap_range(
+            &mut harness,
+            PhysAddr(MAX_PHYS_ADDR),
+            vaddr,
+            PAGE_SIZE,
+            PagingError::InvalidRoot,
+        );
+        assert_rejected_unmap_range(&mut harness, root, vaddr, 0, PagingError::ZeroSize);
+        assert_rejected_unmap_range(
+            &mut harness,
+            root,
+            vaddr,
+            PAGE_SIZE + 1,
+            PagingError::MisalignedSize,
+        );
+        assert_rejected_unmap_range(
+            &mut harness,
+            root,
+            vaddr + 1,
+            PAGE_SIZE,
+            PagingError::MisalignedAddress,
+        );
+        assert_rejected_unmap_range(
+            &mut harness,
+            root,
+            0x0000_8000_0000_0000,
+            PAGE_SIZE,
+            PagingError::NonCanonicalAddress,
+        );
+        assert_rejected_unmap_range(
+            &mut harness,
+            root,
+            0x0000_7fff_ffff_f000,
+            2 * PAGE_SIZE,
+            PagingError::NonCanonicalAddress,
+        );
+        assert_rejected_unmap_range(
+            &mut harness,
+            root,
+            0xffff_ffff_ffff_f000,
+            2 * PAGE_SIZE,
+            PagingError::AddressOverflow,
+        );
+        assert_eq!(harness.allocator.owned_count(), owned);
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(vaddr)),
+            root_raw
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr + 0x81), &harness.memory),
+            Some(PhysAddr(paddr + 0x81))
+        );
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn unmap_range_continues_after_partial_failure() {
+        let mut harness = TestHarness::new();
+        let vaddr = 0x0000_0000_0040_0000usize;
+        let paddr = 0x0000_0000_0030_0000usize;
+        let size = 3 * PAGE_SIZE;
+        map_test_range(&mut harness, vaddr, paddr, size);
+        harness.controller.arm(&[(FailureOp::Write, 1)]);
+        let result = unmap_range(
+            harness.root,
+            VirtAddr(vaddr),
+            size,
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        assert_eq!(
+            result,
+            Err(PagingError::Backend(harness.controller.write_error()))
+        );
+        assert_eq!(harness.allocator.owned_count(), 4);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr), &harness.memory),
+            None
+        );
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(vaddr + PAGE_SIZE + 0x44),
+                &harness.memory
+            ),
+            Some(PhysAddr(paddr + PAGE_SIZE + 0x44)),
+            "page whose leaf clear failed remains mapped"
+        );
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(vaddr + 2 * PAGE_SIZE),
+                &harness.memory
+            ),
+            None,
+            "third page is still attempted after the failure"
+        );
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.attempts, 3);
+        assert_eq!(write.successes, 2);
+        assert!(write.triggered);
+        assert_eq!(write.successful_before_failure, Some(1));
+        assert_eq!(harness.controller.operation(FailureOp::Release).attempts, 0);
+        assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Write]);
+    }
+
+    #[test]
+    fn unmap_range_cleanup_only_failure_is_reported_with_consistent_state() {
+        let mut harness = TestHarness::new();
+        let vaddr = 0x0000_0000_0040_0000usize;
+        let paddr = 0x0000_0000_0030_0000usize;
+        let size = 2 * PAGE_SIZE;
+        map_test_range(&mut harness, vaddr, paddr, size);
+        let (_, _, pt, _) = walk_mapped_4k(&harness, vaddr);
+        harness.controller.arm(&[(FailureOp::Release, 0)]);
+        let result = unmap_range(
+            harness.root,
+            VirtAddr(vaddr),
+            size,
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let release_error = harness.controller.release_error();
+        match result {
+            Err(PagingError::CleanupFailed(cleanup)) => {
+                assert_eq!(
+                    cleanup.original,
+                    PagingErrorKind::FrameFreeFailed(release_error)
+                );
+                assert_eq!(cleanup.kind, CleanupKind::FreeFrame(pt));
+                assert_eq!(cleanup.detail, release_error as u64);
+                assert_eq!(cleanup.frame, Some(pt));
+            }
+            other => panic!("expected CleanupFailed, got {other:?}"),
+        }
+        assert_eq!(harness.allocator.owned_count(), 2);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(harness.allocator.is_owned(pt));
+        assert_eq!(
+            harness
+                .memory
+                .setup_read_raw(harness.root, pml4_index(vaddr)),
+            0
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr), &harness.memory),
+            None
+        );
+        assert_eq!(
+            translate_address(harness.root, VirtAddr(vaddr + PAGE_SIZE), &harness.memory),
+            None
+        );
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 3);
+        assert_eq!(release.successes, 2);
+        assert!(release.triggered);
+        assert_eq!(release.successful_before_failure, Some(0));
+        assert_eq!(harness.controller.operation(FailureOp::Write).attempts, 5);
+        assert_eq!(harness.controller.triggered_ops(), vec![FailureOp::Release]);
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    #[test]
+    fn unmap_range_combines_regular_and_cleanup_failures() {
+        let mut harness = TestHarness::new();
+        let vaddr_start = 0x001f_f000usize;
+        let paddr_start = 0x0000_0000_0500_0000usize;
+        let size = 2 * PAGE_SIZE;
+        map_test_range(&mut harness, vaddr_start, paddr_start, size);
+        let (_, _, pt0, _) = walk_mapped_4k(&harness, vaddr_start);
+        let (_, pd, pt1, _) = walk_mapped_4k(&harness, vaddr_start + PAGE_SIZE);
+        assert_ne!(pt0, pt1);
+        assert_eq!(harness.allocator.owned_count(), 5);
+        harness
+            .controller
+            .arm(&[(FailureOp::Release, 0), (FailureOp::Write, 2)]);
+        let result = unmap_range(
+            harness.root,
+            VirtAddr(vaddr_start),
+            size,
+            &mut harness.memory,
+            &mut harness.allocator,
+        );
+        let write_error = harness.controller.write_error();
+        let release_error = harness.controller.release_error();
+        match result {
+            Err(PagingError::RangeFailed(combined)) => {
+                assert_eq!(combined.first, PagingErrorKind::Backend(write_error));
+                assert_eq!(combined.first_cleanup, None);
+                assert_eq!(
+                    combined.second,
+                    PagingErrorKind::FrameFreeFailed(release_error)
+                );
+                let cleanup = combined
+                    .second_cleanup
+                    .expect("cleanup failure must be preserved");
+                assert_eq!(
+                    cleanup.original,
+                    PagingErrorKind::FrameFreeFailed(release_error)
+                );
+                assert_eq!(cleanup.kind, CleanupKind::FreeFrame(pt0));
+                assert_eq!(cleanup.detail, release_error as u64);
+                assert_eq!(cleanup.frame, Some(pt0));
+            }
+            other => panic!("expected RangeFailed, got {other:?}"),
+        }
+        assert_eq!(harness.allocator.owned_count(), 5);
+        assert!(harness.allocator.is_owned(harness.root));
+        assert!(harness.allocator.is_owned(pt0));
+        assert!(harness.allocator.is_owned(pd));
+        assert!(harness.allocator.is_owned(pt1));
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(vaddr_start + VADDR_4K_OFFSET),
+                &harness.memory
+            ),
+            None,
+            "first page leaf was cleared before its frame release failed"
+        );
+        assert_eq!(
+            translate_address(
+                harness.root,
+                VirtAddr(vaddr_start + PAGE_SIZE + VADDR_4K_OFFSET),
+                &harness.memory
+            ),
+            Some(PhysAddr(paddr_start + PAGE_SIZE + VADDR_4K_OFFSET)),
+            "second page leaf clear failed and remains mapped"
+        );
+        let release = harness.controller.operation(FailureOp::Release);
+        assert_eq!(release.attempts, 1);
+        assert_eq!(release.successes, 0);
+        assert!(release.triggered);
+        assert_eq!(release.successful_before_failure, Some(0));
+        let write = harness.controller.operation(FailureOp::Write);
+        assert_eq!(write.attempts, 3);
+        assert_eq!(write.successes, 2);
+        assert!(write.triggered);
+        assert_eq!(write.successful_before_failure, Some(2));
+        assert_eq!(
+            harness.controller.triggered_ops(),
+            vec![FailureOp::Release, FailureOp::Write]
+        );
+        assert_eq!(harness.controller.last_failed(), Some(FailureOp::Write));
+        assert_eq!(harness.allocator.double_free_attempts, 0);
+    }
+
+    // --- MemoryType safety and production allocator availability ---
+
+    #[test]
+    fn memory_type_safety_and_allocator_availability_contract() {
+        assert_eq!(MemoryType::Usable.try_to_raw(), Some(0));
+        assert_eq!(MemoryType::Available.try_to_raw(), Some(0));
+        assert_eq!(MemoryType::Available.to_raw(), 0);
+        assert!(MemoryType::Available.is_available());
+        assert!(!MemoryType::Available.is_unknown());
+        assert!(!MemoryType::Available.is_reclaimable());
+
+        // DeviceMemory has no valid Limine discriminant and can never silently
+        // become usable RAM through raw conversion or availability checks.
+        assert_eq!(MemoryType::DeviceMemory.try_to_raw(), None);
+        assert_eq!(MemoryType::DeviceMemory.to_raw(), 0);
+        assert_eq!(MemoryType::from_raw(0), MemoryType::Usable);
+        assert_ne!(MemoryType::from_raw(0), MemoryType::DeviceMemory);
+        assert!(!MemoryType::DeviceMemory.is_available());
+        assert!(!MemoryType::DeviceMemory.is_reclaimable());
+        assert!(!MemoryType::DeviceMemory.is_unknown());
+
+        assert_eq!(MemoryType::Unknown(42).try_to_raw(), Some(42));
+        assert_eq!(MemoryType::Unknown(42).to_raw(), 42);
+        assert!(MemoryType::Unknown(42).is_unknown());
+        assert!(!MemoryType::Unknown(42).is_available());
+        assert!(!MemoryType::Unknown(42).is_reclaimable());
+
+        for reclaimable in [
+            MemoryType::AcpiReclaimable,
+            MemoryType::BootloaderReclaimable,
+        ] {
+            assert!(reclaimable.is_reclaimable());
+            assert!(!reclaimable.is_available());
+        }
+        for reserved in [
+            MemoryType::Reserved,
+            MemoryType::AcpiNvs,
+            MemoryType::BadMemory,
+            MemoryType::ExecutableAndModules,
+            MemoryType::Framebuffer,
+            MemoryType::ReservedMapped,
+            MemoryType::DeviceMemory,
+        ] {
+            assert!(!reserved.is_available());
+            assert!(!reserved.is_reclaimable());
+        }
+
+        // Production allocator mapping: only Available/Usable frames become
+        // allocatable. Device, reserved, reclaimable, and unknown frames stay
+        // permanently reserved.
+        let regions = [
+            MemoryRegion::new(PhysAddr(0), PAGE_SIZE, MemoryType::Available),
+            MemoryRegion::new(PhysAddr(PAGE_SIZE), PAGE_SIZE, MemoryType::DeviceMemory),
+            MemoryRegion::new(PhysAddr(2 * PAGE_SIZE), PAGE_SIZE, MemoryType::Reserved),
+            MemoryRegion::new(
+                PhysAddr(3 * PAGE_SIZE),
+                PAGE_SIZE,
+                MemoryType::AcpiReclaimable,
+            ),
+            MemoryRegion::new(
+                PhysAddr(4 * PAGE_SIZE),
+                PAGE_SIZE,
+                MemoryType::BootloaderReclaimable,
+            ),
+            MemoryRegion::new(PhysAddr(5 * PAGE_SIZE), PAGE_SIZE, MemoryType::Unknown(99)),
+            MemoryRegion::new(PhysAddr(6 * PAGE_SIZE), PAGE_SIZE, MemoryType::Usable),
+        ];
+        let mut allocator =
+            FrameAllocator::<1>::from_memory_map(&regions, PhysAddr(0), PhysAddr(0))
+                .expect("valid memory map");
+        assert_eq!(allocator.total_frame_count(), 7);
+        assert_eq!(allocator.free_frame_count(), 2);
+        assert_eq!(allocator.reserved_frame_count(), 5);
+        for frame in 1..=5usize {
+            assert!(
+                allocator.is_frame_reserved(frame),
+                "frame {frame} must be reserved"
+            );
+            assert!(!allocator.is_frame_free(frame));
+            assert!(allocator.is_frame_allocated(frame));
+        }
+        assert!(allocator.is_frame_free(0));
+        assert!(allocator.is_frame_free(6));
+        assert_eq!(allocator.allocate_phys_frame(), Some(PhysAddr(0)));
+        assert_eq!(
+            allocator.allocate_phys_frame(),
+            Some(PhysAddr(6 * PAGE_SIZE))
+        );
+        assert_eq!(allocator.allocate_phys_frame(), None);
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.free_phys_frame(PhysAddr(0)), Ok(()));
+        assert_eq!(
+            allocator.free_phys_frame(PhysAddr(0)),
+            Err(AllocError::DoubleFree)
+        );
+        assert_eq!(
+            allocator.free_phys_frame(PhysAddr(PAGE_SIZE)),
+            Err(AllocError::ReservedFrame)
+        );
+        assert_eq!(allocator.free_frame_count(), 1);
     }
 }
