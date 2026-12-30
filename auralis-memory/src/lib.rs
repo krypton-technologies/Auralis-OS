@@ -21,6 +21,9 @@
 //!   dual-bitmap allocator with const-generic capacity, out-of-memory handling,
 //!   double-free detection, and permanent reserved-frame protection. It does
 //!   not allocate heap memory.
+//! * [`limine`] contains the Limine v12.12.0 ABI definitions and the safe,
+//!   heap-free validation/conversion/initialization helpers used by the
+//!   kernel's isolated boot-protocol boundary.
 //! * [`backend`] defines the [`PhysicalMemory`] trait used by paging code to
 //!   read and write page tables without assuming identity-mapped or host
 //!   memory.
@@ -45,6 +48,7 @@ pub mod address;
 pub mod alignment;
 pub mod backend;
 pub mod frame_allocator;
+pub mod limine;
 pub mod memory_map;
 pub mod page_table;
 pub mod pte;
@@ -83,8 +87,9 @@ pub const LIMINE_COMMON_MAGIC_1: u64 = 0x0a82e883a194f07b;
 
 /// Requested Limine base revision (array of three 64-bit values).
 /// Per Limine v12.12.0: {0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, N}.
-/// The third value is the sub-revision; 0 is used as the base.
-pub const LIMINE_BASE_REVISION: [u64; 3] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 0];
+/// Base revision 6 is the latest revision specified by Limine v12.12.0;
+/// the bootloader overwrites the third word with 0 when it is supported.
+pub const LIMINE_BASE_REVISION: [u64; 3] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 6];
 /// Limine request start delimiter.
 pub const LIMINE_REQUESTS_START_MARKER: [u64; 4] = [
     0xf6b8f4b39de7d1ae,

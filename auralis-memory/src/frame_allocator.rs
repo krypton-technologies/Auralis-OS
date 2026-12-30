@@ -52,7 +52,7 @@ impl<const BITMAP_WORDS: usize> FrameAllocator<BITMAP_WORDS> {
     /// Create an allocator that initially manages `total_frames` free frames.
     ///
     /// `total_frames` must not exceed [`Self::capacity_frames`].
-    pub fn new(total_frames: usize) -> Result<Self, AllocError> {
+    pub const fn new(total_frames: usize) -> Result<Self, AllocError> {
         if total_frames > Self::capacity_frames() {
             return Err(AllocError::InvalidCapacity);
         }
@@ -167,6 +167,16 @@ impl<const BITMAP_WORDS: usize> FrameAllocator<BITMAP_WORDS> {
                     clear_bit(&mut self.allocated, frame);
                     self.free_frames += 1;
                 }
+            }
+        }
+
+        // Hole protection: any tracked frame still marked allocated but not
+        // explicitly made available by the map is permanently reserved.
+        // This prevents free_frame() from making untracked/unavailable holes
+        // allocatable, which would violate the allocator's invariants.
+        for frame in 0..self.total_frames {
+            if test_bit(&self.allocated, frame) && !test_bit(&self.reserved, frame) {
+                set_bit(&mut self.reserved, frame);
             }
         }
 
@@ -461,9 +471,13 @@ mod tests {
                 .expect("map fits");
         assert_eq!(allocator.total_frame_count(), 9);
         assert_eq!(allocator.free_frame_count(), 6);
-        assert_eq!(allocator.reserved_frame_count(), 2);
+        // Hole protection: frame 0 is a tracked hole not covered by any map
+        // entry, so it is permanently reserved.
+        assert_eq!(allocator.reserved_frame_count(), 3);
+        assert!(allocator.is_frame_reserved(0));
         assert!(allocator.is_frame_reserved(1));
         assert!(allocator.is_frame_reserved(3));
+        assert_eq!(allocator.free_frame(0), Err(AllocError::ReservedFrame));
         assert_eq!(allocator.free_frame(1), Err(AllocError::ReservedFrame));
         assert_eq!(allocator.free_frame(3), Err(AllocError::ReservedFrame));
         assert!(allocator.is_frame_free(2));

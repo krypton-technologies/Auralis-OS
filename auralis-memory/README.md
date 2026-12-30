@@ -112,3 +112,21 @@ perform port I/O. Host-backend tests would validate algorithms against
 simulated physical memory rather than real hardware page tables. UART,
 GDT/TSS/IDT, Ring 3, processes, scheduler, syscalls, ELF loading, AUR runtime,
 Pluto browser, GUI, SMP, and boot/hardware claims remain out of scope.
+
+### Phase 4.4: Limine Boot Memory Initialization
+
+- **Hole protection**: `init_from_map` permanently reserves tracked frames not
+  covered by any memory-map entry, preventing `free_frame()` from making
+  untracked/unavailable holes allocatable.
+- **Limine v12.12.0 bootstrap**: `auralis-memory/src/limine.rs` provides safe
+  ABI validation, pointer/count/array validators, `convert_region`,
+  `convert_limine_entry`, `BootMemoryMap`, and `initialize_allocator`.
+- **Base revision tag**: `validate_base_revision_tag` checks `tag[0] == magic0`,
+  `tag[1] == requested revision (6)`, `tag[2] == 0`.
+- **Kernel reservation**: complete kernel image and boot structures permanently
+  reserved; overlapping/contradictory regions rejected conservatively.
+- **Test expectations updated**: `allocator_init_from_map_reserves_and_skips_overlaps`
+  expects `reserved_frame_count() == 3` (hole frame 0); `free_frame(0)`
+  returns `AllocError::ReservedFrame`.
+- **No heap in early init**: remaining `#![no_std]` + `#![forbid(unsafe_code)]`;
+  no duplicate allocator/paging logic; no assumed identity mapping/HHDM.

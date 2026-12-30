@@ -3572,4 +3572,687 @@ mod tests {
         );
         assert_eq!(allocator.free_frame_count(), 1);
     }
+
+    // --- Phase 4.4: Limine boot memory bootstrap ---
+
+    use auralis_memory::limine::{
+        compute_kernel_physical_range, convert_limine_entry, convert_region, initialize_allocator,
+        validate_base_revision_tag, validate_entry_array, validate_entry_count,
+        validate_entry_pointer, validate_response_pointer, BootMemoryMap, BootstrapError,
+        LimineExecutableAddressResponse, LimineMemmapEntry, LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
+        LIMINE_MEMMAP_REQUEST_ID,
+    };
+    use auralis_memory::{LIMINE_BASE_REVISION, LIMINE_COMMON_MAGIC_0, LIMINE_COMMON_MAGIC_1};
+
+    fn limine_entry(base: u64, length: u64, entry_type: u64) -> LimineMemmapEntry {
+        LimineMemmapEntry {
+            base,
+            length,
+            entry_type,
+        }
+    }
+
+    fn usable_entry(base: u64, length: u64) -> LimineMemmapEntry {
+        limine_entry(base, length, auralis_memory::types::LIMINE_MEMMAP_USABLE)
+    }
+
+    #[test]
+    fn limine_abi_constants_and_layouts_match_vendored_v12_12_0() {
+        assert_eq!(core::mem::size_of::<LimineMemmapEntry>(), 24);
+        assert_eq!(
+            core::mem::size_of::<auralis_memory::limine::LimineMemmapResponse>(),
+            24
+        );
+        assert_eq!(
+            core::mem::size_of::<auralis_memory::limine::LimineMemmapRequest>(),
+            48
+        );
+        assert_eq!(core::mem::size_of::<LimineExecutableAddressResponse>(), 24);
+        assert_eq!(
+            core::mem::size_of::<auralis_memory::limine::LimineExecutableAddressRequest>(),
+            48
+        );
+        assert_eq!(
+            LIMINE_MEMMAP_REQUEST_ID,
+            [
+                LIMINE_COMMON_MAGIC_0,
+                LIMINE_COMMON_MAGIC_1,
+                0x67cf3d9d378a806f,
+                0xe304acdfc50c3c62,
+            ]
+        );
+        assert_eq!(
+            LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
+            [
+                LIMINE_COMMON_MAGIC_0,
+                LIMINE_COMMON_MAGIC_1,
+                0x71ba76863cc55f63,
+                0xb2644a48c516a487,
+            ]
+        );
+        assert_eq!(
+            LIMINE_BASE_REVISION,
+            [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 6,]
+        );
+    }
+
+    #[test]
+    fn limine_conversion_preserves_types_and_marks_only_usable_memory_available() {
+        let cases = [
+            (0u64, MemoryType::Usable),
+            (1, MemoryType::Reserved),
+            (2, MemoryType::AcpiReclaimable),
+            (3, MemoryType::AcpiNvs),
+            (4, MemoryType::BadMemory),
+            (5, MemoryType::BootloaderReclaimable),
+            (6, MemoryType::ExecutableAndModules),
+            (7, MemoryType::Framebuffer),
+            (8, MemoryType::ReservedMapped),
+            (0xdead_beef, MemoryType::Unknown(0xdead_beef)),
+        ];
+        for (raw_type, expected_type) in cases {
+            let entry = limine_entry(2 * PAGE_SIZE as u64, PAGE_SIZE as u64, raw_type);
+            let region = convert_limine_entry(&entry).expect("aligned entry converts");
+            assert_eq!(region.base, PhysAddr(2 * PAGE_SIZE));
+            assert_eq!(region.length, PAGE_SIZE);
+            assert_eq!(region.memory_type, expected_type);
+            assert_eq!(region.is_available(), raw_type == 0);
+            assert_eq!(region.frame_range(), Ok((2, 3)));
+        }
+
+        // DeviceMemory has no Limine raw discriminator but must remain
+        // unavailable and conservatively outward-aligned when supplied to the
+        // production converter directly.
+        let device = convert_region(0x3001, 1, MemoryType::DeviceMemory).expect("converts");
+        assert_eq!(device.base, PhysAddr(0x3000));
+        assert_eq!(device.length, PAGE_SIZE);
+        assert_eq!(device.memory_type, MemoryType::DeviceMemory);
+        assert!(!device.is_available());
+        assert_eq!(device.frame_range(), Ok((3, 4)));
+
+        for reclaimable_raw in [2u64, 5] {
+            assert!(
+                !convert_limine_entry(&limine_entry(0x1000, PAGE_SIZE as u64, reclaimable_raw))
+                    .expect("converts")
+                    .is_available(),
+                "reclaimable Limine memory must stay unavailable until deliberate reclamation"
+            );
+        }
+    }
+
+    #[test]
+    fn limine_conversion_handles_unaligned_boundaries_without_exposing_partial_frames() {
+        // Usable [0x1001, 0x3fff) is rounded inward to exactly frame 2.
+        let usable = convert_limine_entry(&limine_entry(0x1001, 0x2ffe, 0)).expect("converts");
+        assert_eq!(usable.base, PhysAddr(0x2000));
+        assert_eq!(usable.length, PAGE_SIZE);
+        assert_eq!(usable.frame_range(), Ok((2, 3)));
+        assert!(usable.is_available());
+
+        // A usable byte range that contains no complete frame is reduced to
+        // an empty aligned region and exposes no partial frame.
+        let tiny = convert_limine_entry(&limine_entry(0x4001, 1, 0)).expect("converts");
+        assert_eq!(tiny.base, PhysAddr(0x4000));
+        assert_eq!(tiny.length, 0);
+        assert_eq!(tiny.frame_range(), Ok((4, 4)));
+        assert!(tiny.is_available());
+
+        // Non-usable ranges are rounded outward so every touched frame stays
+        // protected.
+        let one_byte_reserved =
+            convert_limine_entry(&limine_entry(0x5001, 1, 1)).expect("converts");
+        assert_eq!(one_byte_reserved.base, PhysAddr(0x5000));
+        assert_eq!(one_byte_reserved.length, PAGE_SIZE);
+        assert_eq!(one_byte_reserved.frame_range(), Ok((5, 6)));
+        assert!(!one_byte_reserved.is_available());
+
+        let spanning_reserved =
+            convert_limine_entry(&limine_entry(0x7001, 0x1ffe, 7)).expect("converts");
+        assert_eq!(spanning_reserved.base, PhysAddr(0x7000));
+        assert_eq!(spanning_reserved.length, 2 * PAGE_SIZE);
+        assert_eq!(spanning_reserved.frame_range(), Ok((7, 9)));
+        assert!(!spanning_reserved.is_available());
+
+        // Initialize the allocator with a tiny usable entry next to a real
+        // usable frame; the frame containing only the partial usable bytes
+        // must not become allocatable.
+        let entries = [
+            limine_entry(0x4001, 1, 0),
+            usable_entry(8 * PAGE_SIZE as u64, PAGE_SIZE as u64),
+        ];
+        let map = BootMemoryMap::<4>::from_raw_entries(&entries).expect("map validates");
+        assert_eq!(map.available_frames(), 1);
+        let mut allocator = FrameAllocator::<1>::new(0).expect("fits");
+        let report =
+            initialize_allocator(&mut allocator, &map, PhysAddr(0), PhysAddr(0)).expect("inits");
+        assert_eq!(report.usable_region_count, 2);
+        assert_eq!(report.available_frames, 1);
+        assert_eq!(report.allocatable_frames, 1);
+        assert_eq!(report.total_tracked_frames, 9);
+        assert!(!allocator.is_frame_free(4));
+        assert!(allocator.is_frame_allocated(4));
+        assert!(allocator.is_frame_free(8));
+        assert_eq!(allocator.allocate_frame(), Some(8));
+        assert_eq!(allocator.allocate_frame(), None);
+    }
+
+    #[test]
+    fn limine_conversion_rejects_malformed_entries_and_inconsistent_overlaps() {
+        assert_eq!(
+            convert_limine_entry(&limine_entry(0x1000, 0, 0)),
+            Err(BootstrapError::ZeroLengthEntry)
+        );
+        assert_eq!(
+            convert_limine_entry(&limine_entry(u64::MAX - 0xfff, 0x2000, 0)),
+            Err(BootstrapError::AddressOverflow)
+        );
+        assert_eq!(
+            convert_limine_entry(&limine_entry(MAX_PHYS_ADDR as u64, PAGE_SIZE as u64, 0)),
+            Err(BootstrapError::EntryOutOfRange)
+        );
+        assert_eq!(
+            convert_limine_entry(&limine_entry(
+                (MAX_PHYS_ADDR - PAGE_SIZE) as u64,
+                2 * PAGE_SIZE as u64,
+                0
+            )),
+            Err(BootstrapError::EntryOutOfRange)
+        );
+        assert_eq!(
+            convert_limine_entry(&limine_entry(
+                (MAX_PHYS_ADDR - PAGE_SIZE) as u64,
+                2 * PAGE_SIZE as u64,
+                1
+            )),
+            Err(BootstrapError::EntryOutOfRange)
+        );
+
+        let empty: [LimineMemmapEntry; 0] = [];
+        assert_eq!(
+            BootMemoryMap::<4>::from_raw_entries(&empty).err(),
+            Some(BootstrapError::EmptyMemoryMap)
+        );
+        assert_eq!(
+            BootMemoryMap::<4>::from_raw_entries(&[
+                usable_entry(0x1000, PAGE_SIZE as u64),
+                usable_entry(0x2000, PAGE_SIZE as u64),
+                usable_entry(0x3000, PAGE_SIZE as u64),
+                usable_entry(0x4000, PAGE_SIZE as u64),
+                usable_entry(0x5000, PAGE_SIZE as u64),
+            ])
+            .err(),
+            Some(BootstrapError::EntryCapacityExceeded)
+        );
+        assert_eq!(
+            BootMemoryMap::<4>::from_raw_entries(&[
+                usable_entry(0x1000, PAGE_SIZE as u64),
+                limine_entry(0x2000, 0, 0),
+            ])
+            .err(),
+            Some(BootstrapError::ZeroLengthEntry)
+        );
+
+        for entries in [
+            [
+                usable_entry(0x1000, 2 * PAGE_SIZE as u64),
+                usable_entry(0x2000, PAGE_SIZE as u64),
+            ],
+            [
+                usable_entry(0x2000, PAGE_SIZE as u64),
+                usable_entry(0x1000, 2 * PAGE_SIZE as u64),
+            ],
+            [
+                usable_entry(0x1000, 3 * PAGE_SIZE as u64),
+                usable_entry(0x2001, 2 * PAGE_SIZE as u64),
+            ],
+        ] {
+            assert_eq!(
+                BootMemoryMap::<4>::from_raw_entries(&entries).err(),
+                Some(BootstrapError::OverlappingUsableRegions)
+            );
+        }
+
+        for entries in [
+            [
+                usable_entry(0x1000, 2 * PAGE_SIZE as u64),
+                limine_entry(0x2000, PAGE_SIZE as u64, 1),
+            ],
+            [
+                limine_entry(0x2000, PAGE_SIZE as u64, 1),
+                usable_entry(0x1000, 2 * PAGE_SIZE as u64),
+            ],
+            [
+                usable_entry(0x3000, PAGE_SIZE as u64),
+                limine_entry(0x3001, 1, 5),
+            ],
+        ] {
+            assert_eq!(
+                BootMemoryMap::<4>::from_raw_entries(&entries).err(),
+                Some(BootstrapError::ContradictoryMemoryMapOverlap)
+            );
+        }
+
+        // Non-usable entries are explicitly allowed to overlap each other and
+        // may be unsorted.
+        let non_usable_overlap = [
+            limine_entry(0x3000, 2 * PAGE_SIZE as u64, 7),
+            limine_entry(0x1000, 2 * PAGE_SIZE as u64, 5),
+            limine_entry(0x2000, PAGE_SIZE as u64, 1),
+            usable_entry(0x5000, PAGE_SIZE as u64),
+        ];
+        let map = BootMemoryMap::<8>::from_raw_entries(&non_usable_overlap).expect("valid overlap");
+        assert_eq!(map.raw_entries(), &non_usable_overlap);
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.usable_region_count(), 1);
+        assert_eq!(map.reserved_region_count(), 3);
+        assert_eq!(map.available_frames(), 1);
+    }
+
+    #[test]
+    fn limine_boot_pointer_count_and_revision_validation_rejects_malformed_data() {
+        let loaded_tag = [LIMINE_BASE_REVISION[0], LIMINE_BASE_REVISION[2], 0];
+        assert_eq!(validate_base_revision_tag(loaded_tag), Ok(()));
+        assert_eq!(
+            validate_base_revision_tag(LIMINE_BASE_REVISION),
+            Err(BootstrapError::UnsupportedBaseRevision)
+        );
+        assert_eq!(
+            validate_base_revision_tag([LIMINE_BASE_REVISION[0], LIMINE_BASE_REVISION[1], 0]),
+            Err(BootstrapError::UnsupportedBaseRevision)
+        );
+        assert_eq!(
+            validate_base_revision_tag([LIMINE_BASE_REVISION[0], 5, 0]),
+            Err(BootstrapError::UnsupportedBaseRevision)
+        );
+        assert_eq!(
+            validate_base_revision_tag([LIMINE_BASE_REVISION[0], LIMINE_BASE_REVISION[2], 1]),
+            Err(BootstrapError::UnsupportedBaseRevision)
+        );
+        assert_eq!(
+            validate_base_revision_tag([0, LIMINE_BASE_REVISION[2], 0]),
+            Err(BootstrapError::UnsupportedBaseRevision)
+        );
+
+        assert_eq!(
+            validate_response_pointer(0, 24),
+            Err(BootstrapError::NullPointer)
+        );
+        assert_eq!(
+            validate_response_pointer(0x1004, 24),
+            Err(BootstrapError::MisalignedPointer)
+        );
+        assert_eq!(
+            validate_response_pointer(0x0000_8000_0000_0000, 24),
+            Err(BootstrapError::NonCanonicalPointer)
+        );
+        assert_eq!(
+            validate_response_pointer(0xffff_ffff_ffff_f000, 0x2000),
+            Err(BootstrapError::PointerOverflow)
+        );
+        assert_eq!(
+            validate_response_pointer(0x0000_7fff_ffff_f000, 0x1000),
+            Ok(())
+        );
+        assert_eq!(
+            validate_response_pointer(0x0000_7fff_ffff_f000, 0x1008),
+            Err(BootstrapError::NonCanonicalPointer)
+        );
+        assert_eq!(validate_response_pointer(0x1000, 24), Ok(()));
+        assert_eq!(validate_response_pointer(0xffff_8000_0000_1000, 24), Ok(()));
+
+        assert_eq!(
+            validate_entry_count(0, 4),
+            Err(BootstrapError::EmptyMemoryMap)
+        );
+        assert_eq!(validate_entry_count(4, 4), Ok(4));
+        assert_eq!(
+            validate_entry_count(5, 4),
+            Err(BootstrapError::EntryCapacityExceeded)
+        );
+        assert_eq!(
+            validate_entry_count(u64::MAX, 4),
+            Err(BootstrapError::EntryCapacityExceeded)
+        );
+
+        assert_eq!(
+            validate_entry_array(0, 1, 4),
+            Err(BootstrapError::NullPointer)
+        );
+        assert_eq!(
+            validate_entry_array(0x1004, 1, 4),
+            Err(BootstrapError::MisalignedPointer)
+        );
+        assert_eq!(
+            validate_entry_array(0x0000_8000_0000_0000, 1, 4),
+            Err(BootstrapError::NonCanonicalPointer)
+        );
+        assert_eq!(
+            validate_entry_array(0xffff_ffff_ffff_fff8, 2, 4),
+            Err(BootstrapError::PointerOverflow)
+        );
+        assert_eq!(
+            validate_entry_array(0, 0, 4),
+            Err(BootstrapError::EmptyMemoryMap)
+        );
+        assert_eq!(
+            validate_entry_array(0x1000, 5, 4),
+            Err(BootstrapError::EntryCapacityExceeded)
+        );
+        assert_eq!(validate_entry_array(0x1000, 2, 4), Ok(2));
+        assert_eq!(validate_entry_array(0xffff_8000_0000_1000, 4, 4), Ok(4));
+
+        assert_eq!(validate_entry_pointer(0), Err(BootstrapError::NullPointer));
+        assert_eq!(
+            validate_entry_pointer(0x1004),
+            Err(BootstrapError::MisalignedPointer)
+        );
+        assert_eq!(
+            validate_entry_pointer(0x0000_8000_0000_0000),
+            Err(BootstrapError::NonCanonicalPointer)
+        );
+        assert_eq!(
+            validate_entry_pointer(0xffff_ffff_ffff_fff8),
+            Err(BootstrapError::PointerOverflow)
+        );
+        assert_eq!(validate_entry_pointer(0x2000), Ok(()));
+        assert_eq!(validate_entry_pointer(0xffff_8000_0000_2000), Ok(()));
+    }
+
+    #[test]
+    fn limine_bootstrap_initializes_allocator_reserves_kernel_and_protects_unavailable_frames() {
+        // Deliberately unsorted map with allowed overlapping non-usable entries.
+        let entries = [
+            limine_entry(22 * PAGE_SIZE as u64, PAGE_SIZE as u64, 0x99),
+            limine_entry(16 * PAGE_SIZE as u64, 3 * PAGE_SIZE as u64, 7),
+            usable_entry(4 * PAGE_SIZE as u64, 8 * PAGE_SIZE as u64),
+            limine_entry(14 * PAGE_SIZE as u64, 4 * PAGE_SIZE as u64, 5),
+            limine_entry(2 * PAGE_SIZE as u64, PAGE_SIZE as u64, 1),
+        ];
+        let map = BootMemoryMap::<8>::from_raw_entries(&entries).expect("map validates");
+        assert_eq!(map.raw_entries(), &entries);
+        assert_eq!(map.len(), 5);
+        assert_eq!(map.usable_region_count(), 1);
+        assert_eq!(map.reserved_region_count(), 4);
+        assert_eq!(map.available_frames(), 8);
+
+        let virtual_base = 0xffff_ffff_8000_0000u64;
+        let executable = LimineExecutableAddressResponse {
+            revision: 0,
+            physical_base: 6 * PAGE_SIZE as u64,
+            virtual_base,
+        };
+        let (kernel_start, kernel_end) = compute_kernel_physical_range(
+            virtual_base,
+            virtual_base + 2 * PAGE_SIZE as u64,
+            &executable,
+        )
+        .expect("kernel range valid");
+        assert_eq!(kernel_start, PhysAddr(6 * PAGE_SIZE));
+        assert_eq!(kernel_end, PhysAddr(8 * PAGE_SIZE));
+
+        let mut allocator = FrameAllocator::<1>::new(0).expect("fits");
+        let report = initialize_allocator(&mut allocator, &map, kernel_start, kernel_end)
+            .expect("allocator initializes");
+        assert_eq!(report.entry_count, 5);
+        assert_eq!(report.usable_region_count, 1);
+        assert_eq!(report.reserved_region_count, 4);
+        assert_eq!(report.capacity_frames, 64);
+        assert_eq!(report.total_tracked_frames, 23);
+        assert_eq!(report.available_frames, 8);
+        assert_eq!(report.reserved_frames, 17);
+        assert_eq!(report.allocatable_frames, 6);
+        assert_eq!(report.kernel_start, PhysAddr(6 * PAGE_SIZE));
+        assert_eq!(report.kernel_end, PhysAddr(8 * PAGE_SIZE));
+
+        let reserved_frames = [2usize, 6, 7, 14, 15, 16, 17, 18, 22,
+            0usize, 1, 3, 12, 13, 19, 20, 21];
+        for frame in reserved_frames {
+            assert!(
+                allocator.is_frame_reserved(frame),
+                "frame {frame} must be permanently reserved"
+            );
+            assert!(allocator.is_frame_allocated(frame));
+            assert!(!allocator.is_frame_free(frame));
+            assert_eq!(allocator.free_frame(frame), Err(AllocError::ReservedFrame));
+        }
+        for hole in [0usize, 1, 3, 12, 13, 19, 20, 21] {
+            assert!(allocator.is_frame_reserved(hole),
+                "hole {hole} must be permanently reserved after fix");
+            assert!(allocator.is_frame_allocated(hole));
+            assert!(!allocator.is_frame_free(hole));
+        }
+
+        let mut allocated = Vec::new();
+        while let Some(frame) = allocator.allocate_frame() {
+            allocated.push(frame);
+        }
+        assert_eq!(allocated, vec![4, 5, 8, 9, 10, 11]);
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.allocate_frame(), None);
+        assert_eq!(allocator.free_frame(4), Ok(()));
+        assert_eq!(allocator.free_frame(4), Err(AllocError::DoubleFree));
+        assert_eq!(allocator.free_frame(6), Err(AllocError::ReservedFrame));
+    }
+
+    #[test]
+    fn limine_allocator_aligns_unaligned_kernel_ranges_and_zero_length_range() {
+        let entries = [usable_entry(0, 8 * PAGE_SIZE as u64)];
+        let map = BootMemoryMap::<2>::from_raw_entries(&entries).expect("valid map");
+
+        let mut allocator = FrameAllocator::<1>::new(0).expect("fits");
+        let report = initialize_allocator(
+            &mut allocator,
+            &map,
+            PhysAddr(PAGE_SIZE + 1),
+            PhysAddr(4 * PAGE_SIZE - 1),
+        )
+        .expect("initializes");
+        assert_eq!(report.kernel_start, PhysAddr(PAGE_SIZE));
+        assert_eq!(report.kernel_end, PhysAddr(4 * PAGE_SIZE));
+        assert_eq!(report.reserved_frames, 3);
+        assert_eq!(report.allocatable_frames, 5);
+        for frame in 1..=3 {
+            assert!(allocator.is_frame_reserved(frame));
+            assert_eq!(allocator.free_frame(frame), Err(AllocError::ReservedFrame));
+        }
+        for frame in [0usize, 4, 5, 6, 7] {
+            assert!(allocator.is_frame_free(frame));
+        }
+
+        let mut empty_kernel = FrameAllocator::<1>::new(0).expect("fits");
+        let report = initialize_allocator(&mut empty_kernel, &map, PhysAddr(0), PhysAddr(0))
+            .expect("initializes");
+        assert_eq!(report.kernel_start, PhysAddr(0));
+        assert_eq!(report.kernel_end, PhysAddr(0));
+        assert_eq!(report.reserved_frames, 0);
+        assert_eq!(report.allocatable_frames, 8);
+    }
+
+    #[test]
+    fn limine_allocator_capacity_boundaries_and_failed_init_leave_state_uncorrupted() {
+        let entries = [
+            limine_entry(PAGE_SIZE as u64, PAGE_SIZE as u64, 1),
+            usable_entry(2 * PAGE_SIZE as u64, 4 * PAGE_SIZE as u64),
+        ];
+        let map = BootMemoryMap::<4>::from_raw_entries(&entries).expect("valid map");
+        let mut allocator = FrameAllocator::<1>::new(0).expect("fits");
+        let report = initialize_allocator(
+            &mut allocator,
+            &map,
+            PhysAddr(4 * PAGE_SIZE),
+            PhysAddr(5 * PAGE_SIZE),
+        )
+        .expect("initializes");
+        assert_eq!(report.total_tracked_frames, 6);
+        assert_eq!(report.reserved_frames, 2);
+        assert_eq!(report.allocatable_frames, 3);
+        assert_eq!(allocator.allocate_frame(), Some(2));
+        assert_eq!(allocator.free_frame_count(), 2);
+
+        let snapshot = (
+            allocator.total_frame_count(),
+            allocator.reserved_frame_count(),
+            allocator.free_frame_count(),
+            allocator.is_frame_free(2),
+            allocator.is_frame_free(3),
+            allocator.is_frame_allocated(2),
+            allocator.is_frame_reserved(1),
+            allocator.is_frame_reserved(4),
+        );
+        assert_eq!(snapshot, (6, 2, 2, false, true, true, true, true));
+
+        let overflow_entries = [usable_entry(0, 65 * PAGE_SIZE as u64)];
+        let overflow_map =
+            BootMemoryMap::<2>::from_raw_entries(&overflow_entries).expect("valid conversion");
+        assert_eq!(
+            initialize_allocator(&mut allocator, &overflow_map, PhysAddr(0), PhysAddr(0)),
+            Err(BootstrapError::Allocator(AllocError::CapacityExceeded))
+        );
+        assert_eq!(
+            (
+                allocator.total_frame_count(),
+                allocator.reserved_frame_count(),
+                allocator.free_frame_count(),
+                allocator.is_frame_free(2),
+                allocator.is_frame_free(3),
+                allocator.is_frame_allocated(2),
+                allocator.is_frame_reserved(1),
+                allocator.is_frame_reserved(4),
+            ),
+            snapshot
+        );
+
+        assert_eq!(
+            initialize_allocator(
+                &mut allocator,
+                &map,
+                PhysAddr(5 * PAGE_SIZE),
+                PhysAddr(4 * PAGE_SIZE),
+            ),
+            Err(BootstrapError::InvalidKernelRange)
+        );
+        assert_eq!(
+            initialize_allocator(
+                &mut allocator,
+                &map,
+                PhysAddr(MAX_PHYS_ADDR - PAGE_SIZE),
+                PhysAddr(MAX_PHYS_ADDR + PAGE_SIZE),
+            ),
+            Err(BootstrapError::InvalidKernelRange)
+        );
+        assert_eq!(
+            initialize_allocator(
+                &mut allocator,
+                &map,
+                PhysAddr(63 * PAGE_SIZE),
+                PhysAddr(65 * PAGE_SIZE),
+            ),
+            Err(BootstrapError::Allocator(AllocError::CapacityExceeded))
+        );
+        assert_eq!(
+            (
+                allocator.total_frame_count(),
+                allocator.reserved_frame_count(),
+                allocator.free_frame_count(),
+                allocator.is_frame_free(2),
+                allocator.is_frame_free(3),
+                allocator.is_frame_allocated(2),
+                allocator.is_frame_reserved(1),
+                allocator.is_frame_reserved(4),
+            ),
+            snapshot
+        );
+        assert_eq!(allocator.free_frame(2), Ok(()));
+
+        let full_entries = [usable_entry(0, 64 * PAGE_SIZE as u64)];
+        let full_map = BootMemoryMap::<2>::from_raw_entries(&full_entries).expect("valid");
+        let mut exact = FrameAllocator::<1>::new(0).expect("fits");
+        let report = initialize_allocator(&mut exact, &full_map, PhysAddr(0), PhysAddr(0))
+            .expect("exact capacity fits");
+        assert_eq!(report.capacity_frames, 64);
+        assert_eq!(report.total_tracked_frames, 64);
+        assert_eq!(report.allocatable_frames, 64);
+        for expected in 0..64usize {
+            assert_eq!(exact.allocate_frame(), Some(expected));
+        }
+        assert_eq!(exact.allocate_frame(), None);
+        assert_eq!(exact.free_frame_count(), 0);
+    }
+
+    #[test]
+    fn limine_kernel_physical_range_uses_bootloader_response_and_rejects_invalid_ranges() {
+        let virtual_base = 0xffff_ffff_8000_0000u64;
+        let physical_base = 0x20_0000u64;
+        let executable = LimineExecutableAddressResponse {
+            revision: 0,
+            physical_base,
+            virtual_base,
+        };
+        assert_eq!(
+            compute_kernel_physical_range(
+                virtual_base + 0x1000,
+                virtual_base + 0x5000,
+                &executable,
+            ),
+            Ok((
+                PhysAddr((physical_base + 0x1000) as usize),
+                PhysAddr((physical_base + 0x5000) as usize),
+            ))
+        );
+
+        let above_limit = LimineExecutableAddressResponse {
+            revision: 0,
+            physical_base: MAX_PHYS_ADDR as u64 + 1,
+            virtual_base,
+        };
+        assert_eq!(
+            compute_kernel_physical_range(virtual_base, virtual_base + 0x1000, &above_limit),
+            Err(BootstrapError::InvalidExecutableAddress)
+        );
+
+        assert_eq!(
+            compute_kernel_physical_range(virtual_base, virtual_base, &executable),
+            Err(BootstrapError::InvalidKernelRange)
+        );
+        assert_eq!(
+            compute_kernel_physical_range(
+                virtual_base + 0x2000,
+                virtual_base + 0x1000,
+                &executable
+            ),
+            Err(BootstrapError::InvalidKernelRange)
+        );
+        assert_eq!(
+            compute_kernel_physical_range(
+                virtual_base - PAGE_SIZE as u64,
+                virtual_base + PAGE_SIZE as u64,
+                &executable
+            ),
+            Err(BootstrapError::InvalidKernelRange)
+        );
+
+        let near_top = LimineExecutableAddressResponse {
+            revision: 0,
+            physical_base: (MAX_PHYS_ADDR - PAGE_SIZE) as u64,
+            virtual_base,
+        };
+        assert_eq!(
+            compute_kernel_physical_range(
+                virtual_base,
+                virtual_base + 2 * PAGE_SIZE as u64,
+                &near_top
+            ),
+            Err(BootstrapError::InvalidKernelRange)
+        );
+
+        let overflow = LimineExecutableAddressResponse {
+            revision: 0,
+            physical_base: MAX_PHYS_ADDR as u64,
+            virtual_base: 0,
+        };
+        assert_eq!(
+            compute_kernel_physical_range(0xffff_ffff_8000_0000, 0xffff_ffff_8000_1000, &overflow),
+            Err(BootstrapError::AddressOverflow)
+        );
+    }
 }

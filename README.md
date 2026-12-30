@@ -35,3 +35,9 @@ Auralis OS is an independent operating system combining:
 ### Documentation
 - See `ENGINEERING_REPORT.md` for detailed implementation plan
 - See `PHASES.md` for phase-by-phase development roadmap
+
+### Phase 4.4 Status
+- **Branch**: `feature/phase-4-4-limine-memory-bootstrap`
+- **Objective**: Integrate production `auralis-memory` with Limine v12.12.0 boot-time memory-map initialization and `FrameAllocator` initialization.
+- **Status**: Local verification complete (`cargo fmt`, `cargo check --workspace`, `cargo check --workspace --tests`, kernel build all pass). Host tests compiled/type-checked; host link step blocked by missing import libraries (MSVC/GNU). CI branch trigger updated.
+- **Documentation**: `docs/kernel/phase-4-4-memory-bootstrap.md`; `ENGINEERING_REPORT.md` updated.
