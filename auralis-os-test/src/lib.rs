@@ -4087,8 +4087,13 @@ mod tests {
         )
         .expect("initializes");
         assert_eq!(report.total_tracked_frames, 6);
-        assert_eq!(report.reserved_frames, 2);
+        // Frame 0 is an uncovered tracked hole, frame 1 is the Reserved
+        // entry, and frame 4 is the kernel image: all three are permanently
+        // reserved.
+        assert_eq!(report.reserved_frames, 3);
         assert_eq!(report.allocatable_frames, 3);
+        assert!(allocator.is_frame_reserved(0));
+        assert_eq!(allocator.free_frame(0), Err(AllocError::ReservedFrame));
         assert_eq!(allocator.allocate_frame(), Some(2));
         assert_eq!(allocator.free_frame_count(), 2);
 
@@ -4101,8 +4106,9 @@ mod tests {
             allocator.is_frame_allocated(2),
             allocator.is_frame_reserved(1),
             allocator.is_frame_reserved(4),
+            allocator.is_frame_reserved(0),
         );
-        assert_eq!(snapshot, (6, 2, 2, false, true, true, true, true));
+        assert_eq!(snapshot, (6, 3, 2, false, true, true, true, true, true));
 
         let overflow_entries = [usable_entry(0, 65 * PAGE_SIZE as u64)];
         let overflow_map =
@@ -4121,6 +4127,7 @@ mod tests {
                 allocator.is_frame_allocated(2),
                 allocator.is_frame_reserved(1),
                 allocator.is_frame_reserved(4),
+                allocator.is_frame_reserved(0),
             ),
             snapshot
         );
@@ -4162,6 +4169,7 @@ mod tests {
                 allocator.is_frame_allocated(2),
                 allocator.is_frame_reserved(1),
                 allocator.is_frame_reserved(4),
+                allocator.is_frame_reserved(0),
             ),
             snapshot
         );
