@@ -77,17 +77,35 @@ impl<const BITMAP_WORDS: usize> FrameAllocator<BITMAP_WORDS> {
 
     /// Initialize tracking state from a Limine-style physical memory map.
     ///
+    /// Frame index `i` corresponds to physical address `i * PAGE_SIZE`; the
+    /// allocator tracks physical frame indices from zero through
+    /// `capacity_frames() - 1` (with the default configuration: 262,144 frames
+    /// covering the physical span `[0, 1 GiB)`). A memory map that only
+    /// contains a small amount of usable RAM at a high physical address still
+    /// requires frame indices up to that address to be tracked; a usable
+    /// region whose end frame exceeds capacity fails with
+    /// [`AllocError::CapacityExceeded`] rather than being clipped.
+    ///
     /// All frames in the map's tracked span start unavailable. Only frames in
-    /// [`crate::types::MemoryType::Available`] regions that do not overlap a
-    /// reserved region or the kernel image become allocatable. The tracked
-    /// frame count is derived from the highest frame referenced by the map and
-    /// the kernel image range.
+    /// [`crate::types::MemoryType::Available`] / [`crate::types::MemoryType::Usable`]
+    /// regions that do not overlap a reserved region or the kernel image become
+    /// allocatable. The tracked frame count is derived from the highest frame
+    /// referenced by the map and the kernel image range.
+    ///
+    /// Frames within the tracked span that are not covered by any available
+    /// region (unavailable map entries, inter-region gaps, or untracked holes)
+    /// are permanently reserved, so [`Self::free_frame`] can never make them
+    /// allocatable.
     ///
     /// The kernel image range `[kernel_start, kernel_end)` is rounded outward
-    /// to whole 4 KiB frames and permanently reserved. Reserved regions above
-    /// the allocator's capacity are ignored (they cannot be allocated anyway);
-    /// an available region or kernel image that exceeds capacity returns
-    /// [`AllocError::CapacityExceeded`].
+    /// to whole 4 KiB frames and permanently reserved. Unavailable regions
+    /// entirely above the allocator's capacity are ignored (they cannot be
+    /// allocated anyway); unavailable regions that straddle the capacity
+    /// boundary are clipped to the tracked span. An available region or kernel
+    /// image that exceeds capacity returns [`AllocError::CapacityExceeded`].
+    ///
+    /// All validation occurs before any allocator state is mutated, so an
+    /// error leaves a previously initialized allocator unchanged.
     pub fn init_from_map(
         &mut self,
         regions: &[MemoryRegion],
@@ -511,5 +529,641 @@ mod tests {
         assert_eq!(allocator.allocate_contiguous(3), Some(4));
         assert_eq!(allocator.allocate_contiguous(1), Some(7));
         assert_eq!(allocator.allocate_contiguous(1), None);
+    }
+
+    #[test]
+    fn allocator_default_capacity_and_storage_match_documented_values() {
+        assert_eq!(DEFAULT_BITMAP_WORDS, 4096);
+        assert_eq!(
+            FrameAllocator::<DEFAULT_BITMAP_WORDS>::capacity_frames(),
+            262_144
+        );
+        assert_eq!(
+            FrameAllocator::<DEFAULT_BITMAP_WORDS>::capacity_frames() * PAGE_SIZE,
+            1 << 30
+        );
+        assert_eq!(
+            2 * DEFAULT_BITMAP_WORDS * core::mem::size_of::<u64>(),
+            64 * 1024
+        );
+        assert_eq!(MAX_PHYS_ADDR, 1usize << 52);
+
+        // Frame index 0 corresponds to physical address zero, and index 1 to
+        // physical address PAGE_SIZE.
+        let mut allocator = FrameAllocator::<DEFAULT_BITMAP_WORDS>::new(2).expect("fits");
+        assert_eq!(allocator.allocate_frame(), Some(0));
+        assert_eq!(
+            FrameSource::allocate_phys_frame(&mut allocator),
+            Some(PhysAddr(PAGE_SIZE))
+        );
+    }
+
+    #[test]
+    fn allocator_usable_region_ending_at_capacity_succeeds() {
+        // A one-word allocator tracks exactly 64 frames. A usable region whose
+        // end frame equals the capacity must initialize and track all frames.
+        let full = [MemoryRegion::new(
+            PhysAddr(0),
+            64 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&full, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 64);
+        assert_eq!(allocator.free_frame_count(), 64);
+        assert_eq!(allocator.reserved_frame_count(), 0);
+        for expected in 0..64usize {
+            assert_eq!(allocator.allocate_frame(), Some(expected));
+        }
+        assert_eq!(allocator.allocate_frame(), None);
+        assert_eq!(allocator.free_frame_count(), 0);
+
+        // A usable region starting above zero but ending exactly at capacity
+        // tracks the whole span; the uncovered lower frames are holes and stay
+        // permanently reserved.
+        let upper = [MemoryRegion::new(
+            PhysAddr(32 * PAGE_SIZE),
+            32 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&upper, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 64);
+        assert_eq!(allocator.free_frame_count(), 32);
+        assert_eq!(allocator.reserved_frame_count(), 32);
+        assert!(allocator.is_frame_reserved(0));
+        assert!(allocator.is_frame_reserved(31));
+        assert!(!allocator.is_frame_reserved(32));
+        assert!(allocator.is_frame_free(32));
+        assert_eq!(allocator.allocate_frame(), Some(32));
+    }
+
+    #[test]
+    fn allocator_usable_region_starting_at_capacity_is_rejected() {
+        let at_capacity = [MemoryRegion::new(
+            PhysAddr(64 * PAGE_SIZE),
+            PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&at_capacity, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::CapacityExceeded)
+        );
+        assert_eq!(allocator.total_frame_count(), 0);
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.free_frame(0), Err(AllocError::OutOfBounds));
+        assert_eq!(allocator.allocate_frame(), None);
+    }
+
+    #[test]
+    fn allocator_usable_region_starting_above_capacity_is_rejected() {
+        let above = [MemoryRegion::new(
+            PhysAddr(100 * PAGE_SIZE),
+            4 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&above, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::CapacityExceeded)
+        );
+        assert_eq!(allocator.total_frame_count(), 0);
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.free_frame(100), Err(AllocError::OutOfBounds));
+        assert_eq!(allocator.allocate_frame(), None);
+    }
+
+    #[test]
+    fn allocator_usable_region_crossing_capacity_is_rejected() {
+        let crossing = [MemoryRegion::new(
+            PhysAddr(60 * PAGE_SIZE),
+            8 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&crossing, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::CapacityExceeded)
+        );
+        // The region must not be silently clipped to produce a partial span.
+        assert_eq!(allocator.total_frame_count(), 0);
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert!(!allocator.is_frame_free(60));
+        assert_eq!(allocator.free_frame(60), Err(AllocError::OutOfBounds));
+        assert_eq!(allocator.allocate_frame(), None);
+    }
+
+    #[test]
+    fn allocator_unavailable_region_above_capacity_is_handled_safely() {
+        // An unavailable region entirely above capacity is ignored and does not
+        // extend the tracked span or become allocatable.
+        let above = [
+            MemoryRegion::new(PhysAddr(0), 8 * PAGE_SIZE, MemoryType::Available),
+            MemoryRegion::new(
+                PhysAddr(100 * PAGE_SIZE),
+                4 * PAGE_SIZE,
+                MemoryType::DeviceMemory,
+            ),
+        ];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&above, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 8);
+        assert_eq!(allocator.free_frame_count(), 8);
+        assert_eq!(allocator.reserved_frame_count(), 0);
+        assert_eq!(allocator.allocate_frame(), Some(0));
+        assert_eq!(allocator.free_frame(8), Err(AllocError::OutOfBounds));
+        assert_eq!(allocator.free_frame(100), Err(AllocError::OutOfBounds));
+
+        // An unavailable region straddling the capacity boundary extends the
+        // tracked span to exactly the capacity and is clipped there.
+        let straddling = [
+            MemoryRegion::new(PhysAddr(0), 8 * PAGE_SIZE, MemoryType::Available),
+            MemoryRegion::new(
+                PhysAddr(60 * PAGE_SIZE),
+                8 * PAGE_SIZE,
+                MemoryType::Reserved,
+            ),
+        ];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&straddling, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 64);
+        assert_eq!(allocator.free_frame_count(), 8);
+        assert_eq!(allocator.reserved_frame_count(), 56);
+        assert!(allocator.is_frame_reserved(8));
+        assert!(allocator.is_frame_reserved(60));
+        assert!(allocator.is_frame_reserved(63));
+        assert!(allocator.is_frame_free(0));
+        assert!(allocator.is_frame_free(7));
+        assert!(!allocator.is_frame_free(8));
+        assert_eq!(allocator.free_frame(60), Err(AllocError::ReservedFrame));
+        assert_eq!(allocator.free_frame(8), Err(AllocError::ReservedFrame));
+    }
+
+    #[test]
+    fn allocator_fragmented_map_reserves_gaps_and_unavailable_types() {
+        // Available [0,8), uncovered hole [8,16), Available [16,24),
+        // Reserved [24,32).
+        let regions = [
+            MemoryRegion::new(PhysAddr(0), 8 * PAGE_SIZE, MemoryType::Available),
+            MemoryRegion::new(PhysAddr(16 * PAGE_SIZE), 8 * PAGE_SIZE, MemoryType::Usable),
+            MemoryRegion::new(
+                PhysAddr(24 * PAGE_SIZE),
+                8 * PAGE_SIZE,
+                MemoryType::Reserved,
+            ),
+        ];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&regions, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 32);
+        assert_eq!(allocator.free_frame_count(), 16);
+        assert_eq!(allocator.reserved_frame_count(), 16);
+        for frame in [8usize, 9, 15, 24, 25, 31] {
+            assert!(
+                allocator.is_frame_reserved(frame),
+                "frame {frame} must be reserved"
+            );
+            assert!(!allocator.is_frame_free(frame));
+            assert_eq!(allocator.free_frame(frame), Err(AllocError::ReservedFrame));
+        }
+        assert!(allocator.is_frame_free(0));
+        assert!(allocator.is_frame_free(7));
+        assert!(allocator.is_frame_free(16));
+        assert!(allocator.is_frame_free(23));
+        assert_eq!(allocator.allocate_contiguous(8), Some(0));
+        assert_eq!(allocator.allocate_contiguous(8), Some(16));
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.allocate_frame(), None);
+
+        // Every non-available memory type must remain non-allocatable.
+        let unavailable_types = [
+            MemoryType::Reserved,
+            MemoryType::AcpiReclaimable,
+            MemoryType::AcpiNvs,
+            MemoryType::BadMemory,
+            MemoryType::BootloaderReclaimable,
+            MemoryType::ExecutableAndModules,
+            MemoryType::Framebuffer,
+            MemoryType::ReservedMapped,
+            MemoryType::DeviceMemory,
+            MemoryType::Unknown(42),
+        ];
+        for (index, ty) in unavailable_types.into_iter().enumerate() {
+            // Place each non-available region inside the 64-frame capacity:
+            // [8 + 4*index, 12 + 4*index), ending at frame 48 at most.
+            let start = 8 + index * 4;
+            let end = start + 4;
+            let regions = [
+                MemoryRegion::new(PhysAddr(0), 8 * PAGE_SIZE, MemoryType::Usable),
+                MemoryRegion::new(PhysAddr(start * PAGE_SIZE), 4 * PAGE_SIZE, ty),
+            ];
+            let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+            assert_eq!(
+                allocator.init_from_map(&regions, PhysAddr(0), PhysAddr(0)),
+                Ok(()),
+                "memory type {ty:?} must initialize"
+            );
+            assert_eq!(allocator.total_frame_count(), end);
+            assert_eq!(allocator.free_frame_count(), 8);
+            // [0, 8) is usable; [8, start) are holes and [start, end) is the
+            // typed non-available region. Together [8, end) is reserved.
+            assert_eq!(allocator.reserved_frame_count(), end - 8);
+            for frame in 8..end {
+                assert!(
+                    allocator.is_frame_reserved(frame),
+                    "memory type {ty:?} frame {frame} must be reserved"
+                );
+                assert!(!allocator.is_frame_free(frame));
+                assert_eq!(
+                    allocator.free_frame(frame),
+                    Err(AllocError::ReservedFrame),
+                    "memory type {ty:?} frame {frame}"
+                );
+            }
+            let mut allocated = 0usize;
+            while let Some(frame) = allocator.allocate_frame() {
+                assert!(frame < 8, "memory type {ty:?} allocated frame {frame}");
+                allocated += 1;
+            }
+            assert_eq!(allocated, 8);
+        }
+    }
+
+    #[test]
+    fn allocator_allocates_immediately_below_capacity_boundary() {
+        // Usable frames 56..64 end exactly at the 64-frame capacity. Frames
+        // 0..56 are holes and must remain unavailable.
+        let regions = [MemoryRegion::new(
+            PhysAddr(56 * PAGE_SIZE),
+            8 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&regions, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 64);
+        assert_eq!(allocator.free_frame_count(), 8);
+        assert_eq!(allocator.reserved_frame_count(), 56);
+        assert!(allocator.is_frame_reserved(55));
+        assert!(!allocator.is_frame_reserved(56));
+        assert_eq!(allocator.allocate_frame(), Some(56));
+        assert_eq!(allocator.allocate_contiguous(7), Some(57));
+        assert_eq!(allocator.allocate_frame(), None);
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.free_frame(64), Err(AllocError::OutOfBounds));
+
+        // Release and reallocate the top boundary frame.
+        assert_eq!(allocator.free_frame(63), Ok(()));
+        assert_eq!(allocator.free_frame(63), Err(AllocError::DoubleFree));
+        assert_eq!(allocator.allocate_frame(), Some(63));
+        assert_eq!(allocator.allocate_frame(), None);
+        // Hole frames remain permanently non-free.
+        assert_eq!(allocator.free_frame(0), Err(AllocError::ReservedFrame));
+    }
+
+    #[test]
+    fn allocator_free_rejects_outside_capacity_and_untracked_frames() {
+        let mut allocator = FrameAllocator::<1>::new(4).expect("capacity fits");
+        assert_eq!(allocator.free_frame(4), Err(AllocError::OutOfBounds));
+        assert_eq!(allocator.free_frame(63), Err(AllocError::OutOfBounds));
+        assert_eq!(
+            allocator.free_frame(usize::MAX),
+            Err(AllocError::OutOfBounds)
+        );
+        assert_eq!(allocator.free_frame(0), Err(AllocError::DoubleFree));
+        assert_eq!(allocator.allocate_frame(), Some(0));
+        assert_eq!(allocator.free_frame(0), Ok(()));
+        assert_eq!(allocator.free_frame(0), Err(AllocError::DoubleFree));
+
+        // With a small tracked span, frames inside bitmap capacity but outside
+        // total_frames are rejected as out of bounds.
+        let regions = [MemoryRegion::new(
+            PhysAddr(0),
+            2 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&regions, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 2);
+        assert_eq!(allocator.free_frame(2), Err(AllocError::OutOfBounds));
+        assert_eq!(allocator.free_frame(63), Err(AllocError::OutOfBounds));
+        assert_eq!(
+            allocator.free_frame(usize::MAX / PAGE_SIZE),
+            Err(AllocError::OutOfBounds)
+        );
+        assert!(allocator.is_frame_allocated(2));
+        assert!(!allocator.is_frame_free(2));
+        assert!(!allocator.is_frame_reserved(2));
+    }
+
+    #[test]
+    fn allocator_rejects_overflowing_and_malformed_ranges() {
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+
+        let unaligned_base = [MemoryRegion::new(
+            PhysAddr(1),
+            PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&unaligned_base, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::InvalidAlignment)
+        );
+
+        let unaligned_length = [MemoryRegion::new(
+            PhysAddr(0),
+            PAGE_SIZE + 1,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&unaligned_length, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::InvalidAlignment)
+        );
+
+        let usize_overflow = [MemoryRegion::new(
+            PhysAddr(usize::MAX & !(PAGE_SIZE - 1)),
+            PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&usize_overflow, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::InvalidAddress)
+        );
+
+        let above_max_phys = [MemoryRegion::new(
+            PhysAddr(MAX_PHYS_ADDR - PAGE_SIZE),
+            2 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&above_max_phys, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::InvalidAddress)
+        );
+
+        let valid = [MemoryRegion::new(
+            PhysAddr(0),
+            8 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&valid, PhysAddr(5 * PAGE_SIZE), PhysAddr(4 * PAGE_SIZE)),
+            Err(AllocError::InvalidMemoryMap)
+        );
+        assert_eq!(
+            allocator.init_from_map(&valid, PhysAddr(0), PhysAddr(MAX_PHYS_ADDR + PAGE_SIZE)),
+            Err(AllocError::InvalidAddress)
+        );
+        assert_eq!(
+            allocator.init_from_map(&valid, PhysAddr(0), PhysAddr(65 * PAGE_SIZE)),
+            Err(AllocError::CapacityExceeded)
+        );
+
+        // Every failed call left the allocator unchanged and empty.
+        assert_eq!(allocator.total_frame_count(), 0);
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.reserved_frame_count(), 0);
+        assert_eq!(allocator.allocate_frame(), None);
+    }
+
+    #[test]
+    fn allocator_failed_reinitialization_preserves_previous_state() {
+        let initial_regions = [
+            MemoryRegion::new(PhysAddr(0), 8 * PAGE_SIZE, MemoryType::Available),
+            MemoryRegion::new(PhysAddr(8 * PAGE_SIZE), 4 * PAGE_SIZE, MemoryType::Reserved),
+        ];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&initial_regions, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.allocate_frame(), Some(0));
+        assert_eq!(allocator.allocate_frame(), Some(1));
+        assert_eq!(allocator.total_frame_count(), 12);
+        assert_eq!(allocator.free_frame_count(), 6);
+        assert_eq!(allocator.reserved_frame_count(), 4);
+
+        let mut snapshot = [(false, false, false); 64];
+        for (frame, entry) in snapshot.iter_mut().enumerate() {
+            *entry = (
+                allocator.is_frame_free(frame),
+                allocator.is_frame_allocated(frame),
+                allocator.is_frame_reserved(frame),
+            );
+        }
+
+        // Crossing capacity.
+        let crossing = [MemoryRegion::new(
+            PhysAddr(60 * PAGE_SIZE),
+            8 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&crossing, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::CapacityExceeded)
+        );
+        // Malformed alignment.
+        let malformed = [MemoryRegion::new(
+            PhysAddr(1),
+            PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&malformed, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::InvalidAlignment)
+        );
+        // Invalid kernel range.
+        let valid = [MemoryRegion::new(
+            PhysAddr(0),
+            8 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&valid, PhysAddr(2 * PAGE_SIZE), PhysAddr(PAGE_SIZE)),
+            Err(AllocError::InvalidMemoryMap)
+        );
+        // Overflowing region.
+        let overflow = [MemoryRegion::new(
+            PhysAddr(usize::MAX & !(PAGE_SIZE - 1)),
+            PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&overflow, PhysAddr(0), PhysAddr(0)),
+            Err(AllocError::InvalidAddress)
+        );
+        // Kernel image above capacity.
+        assert_eq!(
+            allocator.init_from_map(&valid, PhysAddr(0), PhysAddr(65 * PAGE_SIZE)),
+            Err(AllocError::CapacityExceeded)
+        );
+
+        assert_eq!(allocator.total_frame_count(), 12);
+        assert_eq!(allocator.free_frame_count(), 6);
+        assert_eq!(allocator.reserved_frame_count(), 4);
+        for (frame, expected) in snapshot.iter().enumerate() {
+            let actual = (
+                allocator.is_frame_free(frame),
+                allocator.is_frame_allocated(frame),
+                allocator.is_frame_reserved(frame),
+            );
+            assert_eq!(*expected, actual, "state changed for frame {frame}");
+        }
+        // Allocator remains usable after the failed attempts.
+        assert_eq!(allocator.allocate_frame(), Some(2));
+    }
+
+    #[test]
+    fn allocator_reinitialization_replaces_previous_state() {
+        let first = [
+            MemoryRegion::new(PhysAddr(0), 8 * PAGE_SIZE, MemoryType::Available),
+            MemoryRegion::new(
+                PhysAddr(8 * PAGE_SIZE),
+                8 * PAGE_SIZE,
+                MemoryType::DeviceMemory,
+            ),
+        ];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&first, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 16);
+        assert_eq!(allocator.free_frame_count(), 8);
+        assert_eq!(allocator.reserved_frame_count(), 8);
+        assert_eq!(allocator.allocate_frame(), Some(0));
+
+        // Reinitializing with a map covering only the upper half must discard
+        // the previous frame-0 availability and treat lower frames as holes.
+        let second = [MemoryRegion::new(
+            PhysAddr(8 * PAGE_SIZE),
+            8 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        assert_eq!(
+            allocator.init_from_map(&second, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 16);
+        assert_eq!(allocator.free_frame_count(), 8);
+        assert_eq!(allocator.reserved_frame_count(), 8);
+        assert!(allocator.is_frame_reserved(0));
+        assert_eq!(allocator.free_frame(0), Err(AllocError::ReservedFrame));
+        assert!(allocator.is_frame_free(8));
+        assert_eq!(allocator.allocate_frame(), Some(8));
+    }
+
+    #[test]
+    fn allocator_adjacent_usable_and_reserved_region_boundaries() {
+        let regions = [
+            MemoryRegion::new(PhysAddr(0), 4 * PAGE_SIZE, MemoryType::Available),
+            MemoryRegion::new(
+                PhysAddr(4 * PAGE_SIZE),
+                4 * PAGE_SIZE,
+                MemoryType::Available,
+            ),
+            MemoryRegion::new(PhysAddr(8 * PAGE_SIZE), 4 * PAGE_SIZE, MemoryType::Reserved),
+            MemoryRegion::new(
+                PhysAddr(12 * PAGE_SIZE),
+                4 * PAGE_SIZE,
+                MemoryType::Available,
+            ),
+        ];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&regions, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 16);
+        assert_eq!(allocator.free_frame_count(), 12);
+        assert_eq!(allocator.reserved_frame_count(), 4);
+        // Adjacent usable descriptors form one contiguous run.
+        assert_eq!(allocator.allocate_contiguous(8), Some(0));
+        assert_eq!(allocator.allocate_contiguous(4), Some(12));
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.allocate_frame(), None);
+        // Release across the descriptor boundary and the reserved boundary.
+        assert_eq!(allocator.free_frame(3), Ok(()));
+        assert_eq!(allocator.free_frame(4), Ok(()));
+        assert_eq!(allocator.free_frame(7), Ok(()));
+        assert_eq!(allocator.free_frame(8), Err(AllocError::ReservedFrame));
+        assert_eq!(allocator.allocate_frame(), Some(3));
+        assert_eq!(allocator.allocate_frame(), Some(4));
+        assert_eq!(allocator.allocate_frame(), Some(7));
+        assert_eq!(allocator.allocate_frame(), None);
+    }
+
+    #[test]
+    fn allocator_accepts_zero_length_regions_and_empty_map() {
+        let zero_length = [
+            MemoryRegion::new(PhysAddr(0), 0, MemoryType::Available),
+            MemoryRegion::new(PhysAddr(MAX_PHYS_ADDR - PAGE_SIZE), 0, MemoryType::Reserved),
+        ];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&zero_length, PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 0);
+        assert_eq!(allocator.free_frame_count(), 0);
+        assert_eq!(allocator.reserved_frame_count(), 0);
+        assert_eq!(allocator.allocate_frame(), None);
+
+        assert_eq!(
+            allocator.init_from_map(&[], PhysAddr(0), PhysAddr(0)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 0);
+        assert_eq!(allocator.allocate_frame(), None);
+    }
+
+    #[test]
+    fn allocator_kernel_reservation_at_capacity_boundary() {
+        let regions = [MemoryRegion::new(
+            PhysAddr(0),
+            64 * PAGE_SIZE,
+            MemoryType::Available,
+        )];
+        let mut allocator = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            allocator.init_from_map(&regions, PhysAddr(60 * PAGE_SIZE), PhysAddr(64 * PAGE_SIZE)),
+            Ok(())
+        );
+        assert_eq!(allocator.total_frame_count(), 64);
+        assert_eq!(allocator.free_frame_count(), 60);
+        assert_eq!(allocator.reserved_frame_count(), 4);
+        for frame in 60..64 {
+            assert!(allocator.is_frame_reserved(frame));
+            assert_eq!(allocator.free_frame(frame), Err(AllocError::ReservedFrame));
+        }
+        assert!(allocator.is_frame_free(59));
+        assert_eq!(allocator.allocate_frame(), Some(0));
+
+        // A kernel image extending past capacity is rejected without mutation.
+        let mut other = FrameAllocator::<1>::new(0).expect("empty allocator");
+        assert_eq!(
+            other.init_from_map(&regions, PhysAddr(60 * PAGE_SIZE), PhysAddr(65 * PAGE_SIZE)),
+            Err(AllocError::CapacityExceeded)
+        );
+        assert_eq!(other.total_frame_count(), 0);
+        assert_eq!(other.allocate_frame(), None);
     }
 }
