@@ -81,12 +81,24 @@ jobs:
 
       - name: Build pinned Limine host tool from vendored source
         run: |
+          set -euo pipefail
           mkdir -p target/limine-build
           cd target/limine-build
-          TOOLCHAIN_FOR_TARGET=x86_64-linux-gnu- \
+          log="$GITHUB_WORKSPACE/target/limine-build.log"
+          if ! TOOLCHAIN_FOR_TARGET=x86_64-linux-gnu- \
             sh "$GITHUB_WORKSPACE/build/tools/limine-v12.12.0/limine-12.12.0/configure" \
-            --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd
-          make -j"$(nproc)" limine
+            --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd \
+            >"$log" 2>&1; then
+            tail -n 40 "$log"
+            echo "::error::Limine configure failed: $(tail -n 6 "$log" | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+          if ! make -j"$(nproc)" limine >>"$log" 2>&1; then
+            tail -n 60 "$log"
+            echo "::error::Limine make failed: $(tail -n 12 "$log" | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+          tail -n 20 "$log"
 
       - name: Build, install, and validate BIOS boot image
         run: |
@@ -149,12 +161,24 @@ jobs:
 
       - name: Build pinned Limine host tool from vendored source
         run: |
+          set -euo pipefail
           mkdir -p target/limine-build
           cd target/limine-build
-          TOOLCHAIN_FOR_TARGET=x86_64-linux-gnu- \
+          log="$GITHUB_WORKSPACE/target/limine-build.log"
+          if ! TOOLCHAIN_FOR_TARGET=x86_64-linux-gnu- \
             sh "$GITHUB_WORKSPACE/build/tools/limine-v12.12.0/limine-12.12.0/configure" \
-            --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd
-          make -j"$(nproc)" limine
+            --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd \
+            >"$log" 2>&1; then
+            tail -n 40 "$log"
+            echo "::error::Limine configure failed: $(tail -n 6 "$log" | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+          if ! make -j"$(nproc)" limine >>"$log" 2>&1; then
+            tail -n 60 "$log"
+            echo "::error::Limine make failed: $(tail -n 12 "$log" | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+          tail -n 20 "$log"
 
       - name: Locate OVMF firmware code and variable-store template
         id: ovmf
