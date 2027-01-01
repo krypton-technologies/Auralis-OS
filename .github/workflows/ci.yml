@@ -121,7 +121,7 @@ jobs:
           ./target/debug/auralis-boot-tool run-suite \
             --mode bios \
             --image target/boot-artifacts/auralis-bios.img \
-            --qemu qemu-system-x86_64 \
+            --qemu "$(command -v qemu-system-x86_64)" \
             --out-dir target/boot-logs/bios \
             --timeout-ms 30000
 
@@ -238,7 +238,7 @@ jobs:
           ./target/debug/auralis-boot-tool run-suite \
             --mode uefi \
             --image target/boot-artifacts/auralis-uefi.img \
-            --qemu qemu-system-x86_64 \
+            --qemu "$(command -v qemu-system-x86_64)" \
             --out-dir target/boot-logs/uefi \
             --timeout-ms 60000 \
             --uefi-code "${{ steps.ovmf.outputs.code }}" \
