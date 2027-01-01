@@ -84,7 +84,7 @@ jobs:
           mkdir -p target/limine-build
           cd target/limine-build
           TOOLCHAIN_FOR_TARGET=x86_64-linux-gnu- \
-            "$GITHUB_WORKSPACE/build/tools/limine-v12.12.0/limine-12.12.0/configure" \
+            sh "$GITHUB_WORKSPACE/build/tools/limine-v12.12.0/limine-12.12.0/configure" \
             --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd
           make -j"$(nproc)" limine
 
@@ -152,7 +152,7 @@ jobs:
           mkdir -p target/limine-build
           cd target/limine-build
           TOOLCHAIN_FOR_TARGET=x86_64-linux-gnu- \
-            "$GITHUB_WORKSPACE/build/tools/limine-v12.12.0/limine-12.12.0/configure" \
+            sh "$GITHUB_WORKSPACE/build/tools/limine-v12.12.0/limine-12.12.0/configure" \
             --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd
           make -j"$(nproc)" limine
 
