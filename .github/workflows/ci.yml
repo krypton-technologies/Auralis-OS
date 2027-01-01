@@ -90,17 +90,17 @@ jobs:
             --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd \
             >"$log" 2>&1; then
             tail -n 40 "$log"
-            echo "::error::Limine configure failed: $(tail -n 6 "$log" | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::Limine configure failed: $(tail -c 900 "$log" | tr '\n' ' ')"
             exit 1
           fi
           if ! make -j"$(nproc)" limine-bios >>"$log" 2>&1; then
             tail -n 60 "$log"
-            echo "::error::Limine make limine-bios failed: $(tail -n 12 "$log" | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::Limine make limine-bios failed: $(tail -c 900 "$log" | tr '\n' ' ')"
             exit 1
           fi
           if ! make -j"$(nproc)" limine >>"$log" 2>&1; then
             tail -n 60 "$log"
-            echo "::error::Limine make limine failed: $(tail -n 12 "$log" | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::Limine make limine failed: $(tail -c 900 "$log" | tr '\n' ' ')"
             exit 1
           fi
           tail -n 20 "$log"
@@ -175,17 +175,17 @@ jobs:
             --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd \
             >"$log" 2>&1; then
             tail -n 40 "$log"
-            echo "::error::Limine configure failed: $(tail -n 6 "$log" | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::Limine configure failed: $(tail -c 900 "$log" | tr '\n' ' ')"
             exit 1
           fi
           if ! make -j"$(nproc)" limine-bios >>"$log" 2>&1; then
             tail -n 60 "$log"
-            echo "::error::Limine make limine-bios failed: $(tail -n 12 "$log" | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::Limine make limine-bios failed: $(tail -c 900 "$log" | tr '\n' ' ')"
             exit 1
           fi
           if ! make -j"$(nproc)" limine >>"$log" 2>&1; then
             tail -n 60 "$log"
-            echo "::error::Limine make limine failed: $(tail -n 12 "$log" | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::Limine make limine failed: $(tail -c 900 "$log" | tr '\n' ' ')"
             exit 1
           fi
           tail -n 20 "$log"
