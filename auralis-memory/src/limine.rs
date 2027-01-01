@@ -39,6 +39,14 @@ pub const LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID: [u64; 4] = [
     0xb2644a48c516a487,
 ];
 
+/// `LIMINE_STACK_SIZE_REQUEST_ID` from Limine v12.12.0.
+pub const LIMINE_STACK_SIZE_REQUEST_ID: [u64; 4] = [
+    LIMINE_COMMON_MAGIC_0,
+    LIMINE_COMMON_MAGIC_1,
+    0x224ef0460a8e8926,
+    0xe1cb0fc25f46ea3d,
+];
+
 /// Common magic (first two words of every Limine request ID).
 pub const LIMINE_COMMON_MAGIC: [u64; 2] = [LIMINE_COMMON_MAGIC_0, LIMINE_COMMON_MAGIC_1];
 
@@ -104,6 +112,28 @@ pub struct LimineExecutableAddressRequest {
     pub revision: u64,
     /// Bootloader-filled response pointer; left untouched if unsupported.
     pub response: *mut LimineExecutableAddressResponse,
+}
+
+/// Limine stack size response (`struct limine_stack_size_response`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimineStackSizeResponse {
+    /// Response revision.
+    pub revision: u64,
+}
+
+/// Limine stack size request (`struct limine_stack_size_request`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct LimineStackSizeRequest {
+    /// Four-word request identifier.
+    pub id: [u64; 4],
+    /// Request revision (0 for the Limine v12.12.0 stack size request).
+    pub revision: u64,
+    /// Bootloader-filled response pointer; left untouched if unsupported.
+    pub response: *mut LimineStackSizeResponse,
+    /// Requested minimum stack size in bytes (default Limine stack is 64 KiB).
+    pub stack_size: u64,
 }
 
 /// Errors produced while validating or converting Limine boot information.

@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "auralis-boot",
+    "auralis-boot-tools",
     "auralis-memory",
     "auralis-os",
     "auralis-os-test",

@@ -11,6 +11,7 @@ on:
       - feature/phase-4-4-limine-memory-bootstrap
       - feature/phase-4-4r-ci-capacity-repair
       - feature/phase-4-4r1-ci-boundary-verification
+      - feature/phase-4-5-qemu-boot-verification
   pull_request:
     branches: [main]
 
@@ -48,3 +49,171 @@ jobs:
 
       - name: Run auralis-os-test tests
         run: cargo test -p auralis-os-test
+
+  qemu-bios:
+    name: QEMU BIOS boot verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU and Limine build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 nasm build-essential
+
+      - name: Build kernel
+        run: cargo build -p auralis-os --target x86_64-unknown-none
+
+      - name: Build boot tool
+        run: cargo build -p auralis-boot-tools
+
+      - name: Build pinned Limine host tool from vendored source
+        run: |
+          mkdir -p target/limine-build
+          cd target/limine-build
+          TOOLCHAIN_FOR_TARGET=x86_64-linux-gnu- \
+            "$GITHUB_WORKSPACE/build/tools/limine-v12.12.0/limine-12.12.0/configure" \
+            --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd
+          make -j"$(nproc)" limine
+
+      - name: Build, install, and validate BIOS boot image
+        run: |
+          ./target/debug/auralis-boot-tool build-images \
+            --kernel target/x86_64-unknown-none/debug/auralis-os-kernel \
+            --limine-dir build/tools/limine-v12.12.0/binary/limine-binary \
+            --limine-tool target/limine-build/bin/limine \
+            --out-dir target/boot-artifacts \
+            --manifest target/boot-artifacts/manifest-bios.txt \
+            --mode bios
+
+      - name: Run BIOS QEMU boot suite
+        run: |
+          ./target/debug/auralis-boot-tool run-suite \
+            --mode bios \
+            --image target/boot-artifacts/auralis-bios.img \
+            --qemu qemu-system-x86_64 \
+            --out-dir target/boot-logs/bios \
+            --timeout-ms 30000
+
+      - name: Upload BIOS boot logs and manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase-4-5-bios-qemu-logs
+          path: |
+            target/boot-logs/bios/**
+            target/boot-artifacts/manifest-bios.txt
+            target/boot-artifacts/bios-install.log
+          if-no-files-found: warn
+
+  qemu-uefi:
+    name: QEMU UEFI boot verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU, OVMF, and Limine build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf nasm build-essential
+
+      - name: Build kernel
+        run: cargo build -p auralis-os --target x86_64-unknown-none
+
+      - name: Build boot tool
+        run: cargo build -p auralis-boot-tools
+
+      - name: Build pinned Limine host tool from vendored source
+        run: |
+          mkdir -p target/limine-build
+          cd target/limine-build
+          TOOLCHAIN_FOR_TARGET=x86_64-linux-gnu- \
+            "$GITHUB_WORKSPACE/build/tools/limine-v12.12.0/limine-12.12.0/configure" \
+            --enable-bios --disable-bios-cd --disable-bios-pxe --disable-uefi-cd
+          make -j"$(nproc)" limine
+
+      - name: Locate OVMF firmware code and variable-store template
+        id: ovmf
+        run: |
+          set -euo pipefail
+          code=""
+          for candidate in \
+            /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_CODE.fd \
+            /usr/share/ovmf/OVMF.fd; do
+            if [ -f "$candidate" ]; then
+              code="$candidate"
+              break
+            fi
+          done
+          vars=""
+          for candidate in \
+            /usr/share/OVMF/OVMF_VARS_4M.fd \
+            /usr/share/OVMF/OVMF_VARS.fd; do
+            if [ -f "$candidate" ]; then
+              vars="$candidate"
+              break
+            fi
+          done
+          if [ -z "$code" ] || [ -z "$vars" ]; then
+            echo "OVMF firmware code or variable-store template not found" >&2
+            ls -R /usr/share/OVMF /usr/share/ovmf 2>/dev/null >&2 || true
+            exit 1
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "vars=$vars" >> "$GITHUB_OUTPUT"
+
+      - name: Build and validate UEFI boot image
+        run: |
+          ./target/debug/auralis-boot-tool build-images \
+            --kernel target/x86_64-unknown-none/debug/auralis-os-kernel \
+            --limine-dir build/tools/limine-v12.12.0/binary/limine-binary \
+            --limine-tool target/limine-build/bin/limine \
+            --out-dir target/boot-artifacts \
+            --manifest target/boot-artifacts/manifest-uefi.txt \
+            --mode uefi
+
+      - name: Run UEFI QEMU boot suite
+        run: |
+          ./target/debug/auralis-boot-tool run-suite \
+            --mode uefi \
+            --image target/boot-artifacts/auralis-uefi.img \
+            --qemu qemu-system-x86_64 \
+            --out-dir target/boot-logs/uefi \
+            --timeout-ms 60000 \
+            --uefi-code "${{ steps.ovmf.outputs.code }}" \
+            --uefi-vars "${{ steps.ovmf.outputs.vars }}"
+
+      - name: Upload UEFI boot logs and manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase-4-5-uefi-qemu-logs
+          path: |
+            target/boot-logs/uefi/**
+            target/boot-artifacts/manifest-uefi.txt
+          if-no-files-found: warn

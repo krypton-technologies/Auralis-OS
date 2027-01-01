@@ -739,6 +739,9 @@ fn assert_1g_reserved_bit_rejected(bit: usize) {
     );
 }
 
+#[cfg(test)]
+mod boot_tests;
+
 mod tests {
     use super::*;
 

@@ -8,3 +8,7 @@ path = "src/lib.rs"
 
 [dependencies]
 auralis-memory = { path = "../auralis-memory" }
+
+[dev-dependencies]
+auralis-boot = { path = "../auralis-boot" }
+auralis-boot-tools = { path = "../auralis-boot-tools" }

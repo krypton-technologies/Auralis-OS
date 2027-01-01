@@ -1,0 +1,15 @@
+[package]
+name = "auralis-boot-tools"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "auralis_boot_tools"
+path = "src/lib.rs"
+
+[[bin]]
+name = "auralis-boot-tool"
+path = "src/main.rs"
+
+[dependencies]
+auralis-boot = { path = "../auralis-boot" }

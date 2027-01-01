@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "auralis-boot"
+version = "0.1.0"
+dependencies = [
+ "auralis-memory",
+]
+
+[[package]]
+name = "auralis-boot-tools"
+version = "0.1.0"
+dependencies = [
+ "auralis-boot",
+]
+
+[[package]]
 name = "auralis-memory"
 version = "0.1.0"
 
@@ -10,6 +24,7 @@ version = "0.1.0"
 name = "auralis-os"
 version = "0.1.0"
 dependencies = [
+ "auralis-boot",
  "auralis-memory",
 ]
 
@@ -17,5 +32,7 @@ dependencies = [
 name = "auralis-os-test"
 version = "0.1.0"
 dependencies = [
+ "auralis-boot",
+ "auralis-boot-tools",
  "auralis-memory",
 ]

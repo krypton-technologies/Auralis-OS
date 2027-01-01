@@ -10,7 +10,8 @@ use auralis_memory::limine::{
     validate_base_revision_tag, validate_entry_array, validate_entry_pointer,
     validate_response_pointer, BootstrapError, LimineExecutableAddressRequest,
     LimineExecutableAddressResponse, LimineMemmapEntry, LimineMemmapRequest, LimineMemmapResponse,
-    DEFAULT_MAX_MEMMAP_ENTRIES, LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID, LIMINE_MEMMAP_REQUEST_ID,
+    LimineStackSizeRequest, DEFAULT_MAX_MEMMAP_ENTRIES, LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
+    LIMINE_MEMMAP_REQUEST_ID, LIMINE_STACK_SIZE_REQUEST_ID,
 };
 use auralis_memory::{
     LIMINE_BASE_REVISION, LIMINE_REQUESTS_END_MARKER, LIMINE_REQUESTS_START_MARKER,
@@ -48,6 +49,24 @@ static mut EXECUTABLE_ADDRESS_REQUEST: LimineExecutableAddressRequest =
         revision: 0,
         response: core::ptr::null_mut(),
     };
+
+/// Requested early-boot stack size: 256 KiB.
+///
+/// Limine's default stack is 64 KiB. The debug kernel's stack frame for the
+/// fixed-capacity memory-map conversion exceeds that default, so the kernel
+/// requests a larger stack from the bootloader rather than allowing an early
+/// stack overflow into bootloader-owned memory.
+pub const EARLY_KERNEL_STACK_SIZE: u64 = 256 * 1024;
+
+/// Limine stack size request (`revision = 0`).
+#[used]
+#[link_section = ".limine_requests"]
+static mut STACK_SIZE_REQUEST: LimineStackSizeRequest = LimineStackSizeRequest {
+    id: LIMINE_STACK_SIZE_REQUEST_ID,
+    revision: 0,
+    response: core::ptr::null_mut(),
+    stack_size: EARLY_KERNEL_STACK_SIZE,
+};
 
 /// Limine request-delimiter end marker (8-byte aligned).
 #[used]

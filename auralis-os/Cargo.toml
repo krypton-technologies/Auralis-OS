@@ -9,4 +9,5 @@ path = "src/kernel.rs"
 test = false
 
 [dependencies]
+auralis-boot = { path = "../auralis-boot" }
 auralis-memory = { path = "../auralis-memory" }
